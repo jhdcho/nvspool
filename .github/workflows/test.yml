@@ -1,4 +1,4 @@
-# CPU tests on Apple silicon. Not run yet: whether MLX works on GitHub's macOS runners is unchecked.
+# CPU tests on Apple silicon (MLX on the CPU: PF_CPU=1). No model is downloaded.
 name: test
 on:
   push:
@@ -6,7 +6,7 @@ on:
   pull_request:
 jobs:
   cpu-tests:
-    runs-on: macos-14
+    runs-on: macos-latest   # Apple silicon; macos-14 is no longer offered
     env:
       PF_CPU: "1"
     steps:
