@@ -1,0 +1,68 @@
+# Model profiles. CLI flags override these.
+# A model name may carry the strategy as a tag: qwen36-35b:top4, qwen36-35b:exact, ...
+# `packed` is the model's fast copy. A relative path is under $SOLERA_HOME (default ~/.solera);
+# the shared copy (--storage shared) is the same path with "-shared" added.
+
+[qwen36-35b]
+repo = "mlx-community/Qwen3.6-35B-A3B-4bit"
+size_gb = 20.4
+model_types = ["qwen3_5_moe"]
+packed = "models/qwen36-35b"
+strategy = "top4"        # exact | top6 | top4 | fill71
+ram_gb = 10              # 10 -> cap 71, 15 -> cap 136; or set cap directly
+prefix_cache_gb = 1.0
+prefix_entries = 6       # each request stores two entries (prompt snapshot, prompt + reply)
+window = 32              # used by fill71
+context = 32768
+chunk = 2048             # prefill chunk; same speed as 4,096 with 0.2-0.3 GB less memory
+attn_budget_mb = 256     # bound prefill attention scores (src/solera/attention.py); 0 = stock
+prefill = "layer_major"  # each expert read once per prompt; chunk_major = one sweep per chunk
+prefill_overlap = true   # read the next expert group while computing this one
+prefill_deterministic = true   # fixed-order expert sums: the same prompt gives the same result every run
+prefetch_min = 4096      # from this prompt length, read each next layer's first group during attention
+decode_prefetch = 4      # reply tokens: read layer l+1's predicted top k during layer l
+thinking = false
+path = "C"               # slot tensors + batched gather_qmm
+fast_decode = true       # one copy per expert, one sync per layer; ignored on paths A and B
+
+[gemma4-26b]
+repo = "mlx-community/gemma-4-26b-a4b-it-4bit"
+size_gb = 15.3
+model_types = ["gemma4", "gemma4_text"]
+packed = "models/gemma4-26b"
+strategies = ["exact", "top4"]                           # 8 picks; top4 = the top 4
+strategy = "top4"
+ram_gb = 10
+tiers = { "10" = 50, "8" = 35, "6" = 20 }
+prefix_cache_gb = 1.0
+prefix_entries = 6
+window = 32
+context = 32768
+chunk = 2048
+attn_budget_mb = 256
+prefill = "layer_major"
+decode_prefetch = 0
+thinking = false
+path = "C"
+fast_decode = true
+
+[glm47-flash]
+repo = "mlx-community/GLM-4.7-Flash-4bit"
+size_gb = 16.9
+model_types = ["glm4_moe_lite"]
+packed = "models/glm47-flash"
+strategies = ["exact", "top2"]                           # 4 picks; top2 = the top 2 (top4 would be exact)
+strategy = "top2"
+ram_gb = 10
+tiers = { "10" = 20 }
+prefix_cache_gb = 1.0
+prefix_entries = 6
+window = 32
+context = 32768
+chunk = 2048
+attn_budget_mb = 256
+prefill = "layer_major"
+decode_prefetch = 2
+thinking = false
+path = "C"
+fast_decode = true

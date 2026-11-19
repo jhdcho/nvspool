@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+dist/
+build/
+*.egg-info/
+*.npz
+# model copies; Solera keeps them under $SOLERA_HOME (default ~/.solera), never in the repository
+models/
+*.safetensors
+experts.bin
+side.bin

@@ -1,0 +1,22 @@
+# CPU tests on Apple silicon (MLX on the CPU: PF_CPU=1). No model is downloaded.
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  cpu-tests:
+    runs-on: macos-latest   # Apple silicon; macos-14 is no longer offered
+    env:
+      PF_CPU: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --extra serve
+      - run: uv run solera --help
+      - run: |
+          for f in tests/test_*.py; do
+            t=$(basename "$f" .py)
+            echo "== $t"
+            uv run python -m tests.$t
+          done
