@@ -138,8 +138,8 @@ def create_app(worker):
 
     @app.get("/", response_class=HTMLResponse)
     def index():
-        return ("<!doctype html><title>solera</title><p>There is no chat page yet. "
-                "Use <code>/v1/chat/completions</code>, <code>/v1/models</code> or <code>/stats</code>.</p>")
+        from solera.webui import BASELINE_HTML
+        return BASELINE_HTML
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request):
@@ -249,7 +249,7 @@ def create_app(worker):
     return app
 
 
-def serve(make_engine, host="127.0.0.1", port=11500):
+def serve(make_engine, host="127.0.0.1", port=11500, open_browser=False):
     import uvicorn
     worker = Worker(make_engine)
     worker.start()
@@ -258,8 +258,13 @@ def serve(make_engine, host="127.0.0.1", port=11500):
     if worker.error is not None:
         raise worker.error
     e = worker.engine
+    url = f"http://{host}:{port}"
     print(f"serving {', '.join(e.p.model_names())} (default {e.p.name}:{e.strategy}, cap {e.p.cap}, "
-          f"path {e.p.path}) on http://{host}:{port}", flush=True)
+          f"path {e.p.path}) on {url}", flush=True)
+    print(f"baseline web app: {url}/", flush=True)
+    if open_browser:
+        import webbrowser
+        threading.Timer(0.6, lambda: webbrowser.open(f"{url}/")).start()
     uvicorn.run(create_app(worker), host=host, port=port, log_level="warning")
 
 
@@ -277,8 +282,8 @@ def ps(port=11500, host="127.0.0.1"):
     return 0
 
 
-def main(argv):
-    ap = argparse.ArgumentParser(prog="solera serve")
+def main(argv, open_browser=False):
+    ap = argparse.ArgumentParser(prog="solera app" if open_browser else "solera serve")
     ap.add_argument("model", nargs="?", default="qwen36-35b")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=11500)
@@ -292,7 +297,12 @@ def main(argv):
     store = storage.ensure(resolve(a.model, cap=a.cap, path=a.path, ram_gb=a.ram_gb), a.storage, a.src, a.store_dir, a.side)
     print(f"serving {store} ({storage.kind(store)} copy)", flush=True)
     from solera.chat import open_engine
-    serve(lambda: open_engine(a.model, a.cap, a.path, ram_gb=a.ram_gb, store=store), a.host, a.port)
+    serve(lambda: open_engine(a.model, a.cap, a.path, ram_gb=a.ram_gb, store=store),
+          a.host, a.port, open_browser=open_browser)
+
+
+def app_main(argv):
+    main(argv, open_browser=True)
 
 
 def ps_main(argv):

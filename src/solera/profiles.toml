@@ -4,6 +4,9 @@
 # the shared copy (--storage shared) is the same path with "-shared" added.
 
 [qwen36-35b]
+repo = "mlx-community/Qwen3.6-35B-A3B-4bit"
+size_gb = 20.4
+model_types = ["qwen3_5_moe"]
 packed = "models/qwen36-35b"
 strategy = "top4"        # exact | top6 | top4 | fill71
 ram_gb = 10              # 10 -> cap 71, 15 -> cap 136; or set cap directly
@@ -23,6 +26,9 @@ path = "C"               # slot tensors + batched gather_qmm
 fast_decode = true       # one copy per expert, one sync per layer; ignored on paths A and B
 
 [gemma4-26b]
+repo = "mlx-community/gemma-4-26b-a4b-it-4bit"
+size_gb = 15.3
+model_types = ["gemma4", "gemma4_text"]
 packed = "models/gemma4-26b"
 strategies = ["exact", "top4"]                           # 8 picks; top4 = the top 4
 strategy = "top4"
@@ -41,6 +47,9 @@ path = "C"
 fast_decode = true
 
 [glm47-flash]
+repo = "mlx-community/GLM-4.7-Flash-4bit"
+size_gb = 16.9
+model_types = ["glm4_moe_lite"]
 packed = "models/glm47-flash"
 strategies = ["exact", "top2"]                           # 4 picks; top2 = the top 2 (top4 would be exact)
 strategy = "top2"

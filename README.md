@@ -5,9 +5,10 @@ need. Solera keeps the model's always-used weights in memory and streams the res
 from the SSD as each token needs them. A capped pool of recently used experts stays in RAM.
 No retraining, no new weights: it runs the standard MLX 4-bit checkpoints.
 
-- `solera run`: chat in the terminal.
-- `solera serve`: an OpenAI-compatible server on your Mac (127.0.0.1).
-- No data leaves your Mac.
+Three ways to run it (all 100% local — no data leaves your Mac):
+- **CLI:** `solera run <model>` — interactive terminal chat.
+- **Baseline web app:** `solera app <model>` — starts the local server and opens the built-in offline browser chat UI at `http://127.0.0.1:11500/`.
+- **OpenAI-compatible server:** `solera serve <model> --port 11500` — serves `/v1/chat/completions`, `/v1/models`, `/stats`, and the baseline web UI on `127.0.0.1`.
 
 **Status: 0.1 in development.** Apple silicon only. Tested on an M4 Max with 36 GB; 16 GB is the
 intended minimum and is not tested yet.
@@ -36,15 +37,15 @@ when it doesn't.
 
 ## Models
 
-| Profile | Checkpoint to download | Size | Memory tiers |
-|---|---|---:|---|
-| `qwen36-35b` | `mlx-community/Qwen3.6-35B-A3B-4bit` | 20.4 GB | 10, 15 GB |
-| `gemma4-26b` | `mlx-community/gemma-4-26b-a4b-it-4bit` | 15.3 GB | 6, 8, 10 GB |
-| `glm47-flash` | `mlx-community/GLM-4.7-Flash-4bit` | 16.9 GB | 10 GB |
+| Profile | Hugging Face checkpoint | Size | Memory tiers | Default strategy |
+|---|---|---:|---|---|
+| `qwen36-35b` | `mlx-community/Qwen3.6-35B-A3B-4bit` | 20.4 GB | 10, 15 GB | `top4` |
+| `gemma4-26b` | `mlx-community/gemma-4-26b-a4b-it-4bit` | 15.3 GB | 6, 8, 10 GB | `top4` |
+| `glm47-flash` | `mlx-community/GLM-4.7-Flash-4bit` | 16.9 GB | 10 GB | `top2` |
 
-The LM Studio copies of these models are the same files; you can point Solera at them.
-Each model keeps its own licence (Qwen3.6: Apache-2.0; GLM-4.7-Flash: MIT; Gemma 4: see its
-model card).
+The LM Studio copies of these models are byte-identical to the `mlx-community` checkpoints; you can
+point Solera directly at them. Each model keeps its own licence (Qwen3.6: Apache-2.0;
+GLM-4.7-Flash: MIT; Gemma 4: see its model card).
 
 ## Install
 
@@ -52,40 +53,99 @@ Not on PyPI yet. From a clone, with [uv](https://docs.astral.sh/uv/):
 
 ```bash
 git clone https://github.com/jhdcho/solera-llm && cd solera-llm
-```
-
-```bash
 uv sync --extra serve
 ```
 
-## Use
+## Get a model: download or use an existing copy
 
-Download a checkpoint (or use one you already have), then point Solera at it once:
+### Option A: Download with `solera pull`
 
 ```bash
-uv run solera run qwen36-35b --from ~/path/to/Qwen3.6-35B-A3B-4bit
+uv run solera pull qwen36-35b
 ```
 
-The first run makes Solera's fast copy under `~/.solera/models/` (set `SOLERA_HOME` to put it
-elsewhere), checks it, and starts the chat. Later runs need no `--from`:
+`solera pull` checks free disk space, automatically checks whether you already have a copy in LM
+Studio or the Hugging Face cache (pass `--force-download` to ignore local copies), otherwise
+downloads the 4-bit checkpoint from Hugging Face (resumable), builds Solera's fast copy under
+`~/.solera/models/` (set `SOLERA_HOME` to move it), verifies 40 random records, and removes the
+temporary download unless you pass `--keep-download`.
+
+Other `pull` flags:
+- `--storage shared`: keep the downloaded standard checkpoint (compatible with LM Studio / mlx-lm)
+  and build only a ~1.3 GB index instead of packing `experts.bin`.
+- `--download-only`: download the standard Hugging Face checkpoint without packing or indexing.
+- `--find`: list existing local copies found in LM Studio or Hugging Face caches without downloading.
+
+### Option B: Use an existing model (packing is optional)
+
+If you already downloaded a checkpoint (LM Studio, Hugging Face cache, or any folder), pass
+`--from <path>` once on `run`, `app`, or `serve`:
+
+- **Fast copy (packed, default — full speed):** rewrites experts once into a page-aligned
+  `experts.bin` under `~/.solera/models/` (~model size), then verifies it:
+  ```bash
+  uv run solera run qwen36-35b --from ~/path/to/Qwen3.6-35B-A3B-4bit
+  ```
+- **Shared copy (no pack, optional — ~1.3 GB extra):** streams experts directly from your existing
+  checkpoint without copying `experts.bin`, leaving LM Studio's copy untouched. Add `--side` to pack
+  only scales and biases (~6%) for fewer reads per expert:
+  ```bash
+  uv run solera run qwen36-35b --storage shared --from ~/path/to/Qwen3.6-35B-A3B-4bit
+  ```
+
+See [docs/STORAGE.md](docs/STORAGE.md) for the measured speed-vs-space trade-off and lower-level
+`solera pack`, `solera index`, `solera verify`, and `solera inspect` commands.
+
+Once set up, later runs need no `--from`.
+
+## Run Solera: CLI, Baseline Web App, or Server
+
+### 1. CLI (terminal chat)
 
 ```bash
 uv run solera run qwen36-35b
 ```
 
+In-chat commands: `/set strategy exact`, `/stats`, `/clear`, `/bye`.
+
+### 2. Baseline web app (local browser UI)
+
+```bash
+uv run solera app qwen36-35b --port 11500
+```
+
+Starts the local server on `127.0.0.1:11500` and opens the built-in, zero-CDN offline chat UI in
+your browser (model/strategy switcher, streaming replies, Stop, New chat, live RAM and tok/s).
+
+### 3. OpenAI-compatible server (for apps, editors, and agents)
+
 ```bash
 uv run solera serve qwen36-35b --port 11500
 ```
 
-Other options:
+Binds to `127.0.0.1` only. Point any OpenAI-compatible client or agent (or `curl`) at
+`http://127.0.0.1:11500/v1`:
 
-- `--ram-gb 6|8|10|15`: the memory tier (see the model table above).
-- `qwen36-35b:exact` (and other tags): how many of each token's chosen experts are read. The
-  default `top4` reads the top half; it is what the table above measured.
-- `--storage shared --from <checkpoint>`: don't make a second copy; read the checkpoint you
-  already have. See [docs/STORAGE.md](docs/STORAGE.md) for the trade-off.
-- `solera ps`: what a running server holds.
-- `solera --help`: every command.
+```bash
+curl http://127.0.0.1:11500/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen36-35b:top4","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+Inspect a running server from another terminal:
+
+```bash
+uv run solera ps --port 11500
+```
+
+### Common flags (`run`, `app`, `serve`)
+
+- `--ram-gb 6|8|10|15`: choose a memory tier from the model table above (e.g. `gemma4-26b --ram-gb 6`).
+- `<model>:exact` (or `:top4`, `:top2`, `:top6`): pick the expert-read strategy. `exact` matches the
+  full resident model's tokens; the default reads the top half of each token's chosen experts.
+- `--storage fast|shared`: choose packed (default) or in-place shared storage (`--store-dir` sets a
+  custom directory).
+- `solera --help`: list every command.
 
 ## How it works, briefly
 

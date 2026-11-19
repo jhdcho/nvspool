@@ -54,6 +54,9 @@ class Profile:
     ram_gb: int = 10               # the tier this profile resolved to (None when cap was given directly)
     tiers: dict = field(default_factory=lambda: dict(TIER_CAP))
     strategies: tuple = ("exact", "top6", "top4", "fill71")
+    repo: str = ""                 # default Hugging Face repo for `solera pull`
+    size_gb: float = 0.0           # approximate 4-bit download size for disk preflight
+    model_types: tuple = ()        # config.json model_type values for local discovery
     extra: dict = field(default_factory=dict)
 
     def model_names(self):
@@ -101,5 +104,7 @@ def resolve(model, cap=None, path=None, strategy=None, profiles=PROFILES, ram_gb
     known = {k: t.pop(k) for k in list(t) if k in Profile.__dataclass_fields__}
     if "packed" in known:
         known["packed"] = model_dir(known["packed"])
+    if "model_types" in known:
+        known["model_types"] = tuple(known["model_types"])
     return Profile(name=name, strategy=s, cap=int(cap), path=p, extra=t, ram_gb=ram, tiers=tiers,
                    strategies=strategies, **known)

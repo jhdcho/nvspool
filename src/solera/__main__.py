@@ -1,15 +1,17 @@
 """solera <command>   (or python -m solera <command>)
 
+    pull [model]                  download (or locate) a 4-bit MLX checkpoint and set up fast or shared storage
+    run [model[:strategy]]        CLI: interactive terminal chat (/set strategy, /stats, /clear, /bye)
+    app [model] [--port 11500]    Baseline web app: starts the local server and opens http://127.0.0.1:11500/
+    serve [model] [--port 11500]  OpenAI-compatible server on 127.0.0.1 (also serves the baseline web UI at /)
+        pull, run, app, serve: --storage fast (default) | shared, --from <checkpoint or copy>,
+        --store-dir <dir>, --side   (see src/solera/storage.py)
+    ps [--port 11500]             what the running server holds, and its last request
     inspect <checkpoint>          fit report from config and headers only
     pack <checkpoint> <out>       build the packed directory, then verify it
     index <checkpoint> <out> [--side]  like pack, but no experts.bin: experts stream from the checkpoint
                                   (the shared copy); --side also packs scales and biases (~6%) into side.bin
     verify <packed>               40 random records against the source
-    run [model[:strategy]]        terminal chat (/set strategy, /stats, /clear, /bye)
-    serve [model] [--port 11500]  OpenAI-compatible server
-        run and serve: --storage fast (default) | shared, --from <checkpoint or copy>,
-        --store-dir <dir>, --side   (see src/solera/storage.py)
-    ps [--port 11500]             what the running server holds, and its last request
 """
 
 import sys
@@ -20,7 +22,10 @@ def main(argv):
         print(__doc__)
         return
     cmd, rest = argv[0], argv[1:]
-    if cmd == "inspect":
+    if cmd == "pull":
+        from solera.pull import main as pull
+        pull(rest)
+    elif cmd == "inspect":
         from solera.inspect import inspect, print_report
         print_report(inspect(rest[0]))
     elif cmd == "pack":
@@ -40,6 +45,9 @@ def main(argv):
     elif cmd == "run":
         from solera.chat import main as run
         run(rest)
+    elif cmd == "app":
+        from solera.serve import app_main
+        app_main(rest)
     elif cmd == "serve":
         from solera.serve import main as serve
         serve(rest)
