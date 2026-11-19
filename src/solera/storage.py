@@ -1,0 +1,91 @@
+"""Storage options for `run` and `serve`.
+
+    fast    Solera's own copy (packed: experts.bin). Full speed; about the model's size on disk.
+    shared  Reads the experts from the standard checkpoint you already have (indexed, layout
+            "source"); Solera keeps only the core (about 1.3 GB). Other apps keep using the same files.
+
+CLI and server default: fast. `--from <path>` names a checkpoint, or a model directory Solera
+already made:
+- --from a fast copy or a shared directory: used as it is, whatever --storage says.
+- --from a checkpoint, --storage fast: packs it into the profile's directory (made once, then reused).
+- --from a checkpoint, --storage shared: indexes it into <profile directory>-shared (made once, then
+  reused while the checkpoint's files are unchanged).
+Nothing existing is overwritten: a directory that holds something else is an error.
+"""
+
+import json
+from pathlib import Path
+
+STORAGES = ("fast", "shared")
+
+
+def kind(d):
+    """'fast', 'shared' or None (not a model directory Solera made)."""
+    d = Path(d)
+    m = d / "manifest.json"
+    if not (m.is_file() and (d / "core.safetensors").is_file()):
+        return None
+    man = json.loads(m.read_text())
+    if man.get("layout", "packed") == "source":
+        return "shared"
+    return "fast" if (d / "experts.bin").is_file() else None
+
+
+def _same_source(d, src):
+    man = json.loads((Path(d) / "manifest.json").read_text())
+    return Path(man["source"]).resolve() == Path(src).resolve()
+
+
+def default_dir(profile, storage):
+    return profile.packed if storage == "fast" else profile.packed.rstrip("/") + "-shared"
+
+
+def ensure(profile, storage="fast", src=None, out=None, side=False, log=print):
+    """The model directory to open for this profile and choice; makes it when needed."""
+    from solera.store import check_source, index, pack, verify
+    if storage not in STORAGES:
+        raise SystemExit(f"--storage {storage!r}: use fast or shared")
+    if src is not None and kind(src):
+        k = kind(src)
+        if k != storage:
+            log(f"{src} is a {k} copy; using it as it is")
+        return str(src)
+    out = out or default_dir(profile, storage)
+    have = kind(out) if Path(out).exists() else None
+    if src is None:
+        if have == storage:
+            return out
+        if storage == "fast":
+            raise SystemExit(f"no fast copy at {out}; pass --from <checkpoint> to make one")
+        raise SystemExit(f"no shared copy at {out}; pass --from <checkpoint> (the standard files you already have)")
+    if not (Path(src) / "config.json").is_file():
+        raise SystemExit(f"--from {src}: not a model checkpoint (no config.json)")
+    if have == storage and _same_source(out, src):
+        if storage == "shared":
+            try:
+                check_source(json.loads((Path(out) / "manifest.json").read_text()))
+            except RuntimeError as e:
+                raise SystemExit(f"{e} The shared copy at {out} no longer matches; move it away and run again.")
+        return out
+    if Path(out).exists() and any(Path(out).iterdir()):
+        raise SystemExit(f"{out} already holds something else; not overwritten. Choose another directory with --store-dir.")
+    if storage == "fast":
+        log(f"making a fast copy of {src} in {out} (about the model's size; one time)")
+        pack(src, out, log=log)
+    else:
+        log(f"setting up {out} to read {src} in place (about 1.3 GB; one time)")
+        index(src, out, log=log, side=side)
+    if not verify(out, log=log)["passed"]:
+        raise SystemExit(f"{out}: check after setup failed")
+    return out
+
+
+def add_args(ap):
+    ap.add_argument("--storage", choices=STORAGES, default="fast",
+                    help="fast (default): Solera's own copy, full speed. shared: read the standard files in "
+                         "--from directly, about 1.3 GB, may be slower")
+    ap.add_argument("--from", dest="src", metavar="PATH",
+                    help="a checkpoint you already have (LM Studio, Hugging Face cache, a folder), or a copy Solera made")
+    ap.add_argument("--store-dir", metavar="DIR", help="where to make the copy (default: the profile's directory; "
+                                                       "shared adds -shared)")
+    ap.add_argument("--side", action="store_true", help="shared: also copy scales and biases (about 6%%) for fewer reads")

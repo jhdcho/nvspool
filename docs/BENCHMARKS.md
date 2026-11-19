@@ -1,0 +1,75 @@
+# Benchmarks
+
+All numbers are measured on one machine: MacBook Pro, M4 Max, 36 GB, macOS, MLX 0.32.2,
+mlx-lm 0.31.3. Thinking off, greedy decoding, the 4-bit MLX checkpoints listed in the README.
+"Whole model" is stock mlx-lm with every weight in RAM. Scoring: MATH-500 and MMLU-Pro final
+answers, HumanEval+ unit tests, IFEval with Google's checker (strict, prompt level).
+
+On a 50-item subset one item is 2 points; differences of 1–2 items are noise.
+
+## Qwen3.6-35B-A3B, Solera at the 10 GB tier (cap 71, `top4`)
+
+50-item subsets. k = decode prefetch (reads the next layer's likely experts early); k4 is the
+default.
+
+| Benchmark | Whole model | k0 | k2 | k4 |
+|---|---:|---:|---:|---:|
+| HumanEval+ | 45 | 46 | 46 | 47 |
+| IFEval strict | 40 | 41 | 42 | 42 |
+| MATH-500 (8k cap) | 48 | 47 | 47 | 48 |
+| MMLU-Pro (8k cap) | 44 | 41 | 40 | 39 |
+
+| Benchmark | Whole model decode | k4 decode | Whole model peak | Solera peak |
+|---|---:|---:|---:|---:|
+| HumanEval+ | 109.1 tok/s | 23.8 | 20.6 GB | 7.7 GB |
+| IFEval | 110.2 | 31.2 | 20.3 GB | 7.6 GB |
+| MATH-500 | 110.1 | 24.5 | 20.6 GB | 8.0 GB |
+| MMLU-Pro | 110.2 | 26.0 | 20.8 GB | 8.0 GB |
+
+Short prompts: Solera prefill 27–70 tok/s, median time to first token 2.1–3.4 s; whole model
+550–994 tok/s, 0.10–0.22 s. No reply looped in any run.
+
+## Qwen3.6-35B-A3B, full benchmark sets: which experts can be skipped
+
+These runs keep the whole model in RAM and simulate the expert pool (cap 71, about 7.3 GB of
+weights), to measure accuracy on the full sets. `top4` and `top6` read only the top 4 or 6 of the
+router's 8 picks when they are not already in the pool. Qwen3.5-9B (dense, 4-bit, 5.95 GB) is the
+same-memory comparison.
+
+| Benchmark | Items | Whole model | `top4` | `top6` | Dense 9B |
+|---|---:|---:|---:|---:|---:|
+| MATH-500 (8k cap) | 200 | 96.0% | 97.0% | 96.0% | 93.5% |
+| MMLU-Pro (8k cap) | 300 | 85.7% | 84.0% | 86.7% | 75.3% |
+| HumanEval+ | 164 | 91.5% | 91.5% | 90.9% | 82.9% |
+| IFEval strict | 200 | 81.5% | 84.5% | 85.0% | 85.5% |
+
+## Gemma 4 26B-A4B and GLM-4.7-Flash
+
+50-item subsets. Gemma at `top4`; GLM at `exact` (all picks read) and `top50` (top 2 of 4).
+
+| Model | Run | IFEval strict | MMLU-Pro | Decode tok/s |
+|---|---|---:|---:|---:|
+| Gemma 4 26B | whole model | 47 | 37 | 97 |
+| | Solera 10 GB | 47 | 42 | 36–38 |
+| | Solera 8 GB | 48 | 40 | 23–26 |
+| | Solera 6 GB | 47 | – | 17 |
+| GLM-4.7-Flash | whole model | 38 | 23 | 70–75 |
+| | Solera `exact` | 38 | 23 | 9–13 |
+| | Solera `top50` | 41 | 25 | 14–20 |
+
+Under `exact`, GLM's 50 IFEval replies were identical to the whole model's. GLM's whole model cuts
+off or loops on about a third of the IFEval prompts; `top50`'s higher score comes mostly from
+finishing more replies, not from better answers.
+
+## Storage: fast copy against shared copy
+
+The same benchmark run from Solera's fast copy and from a shared copy (experts read from the
+original checkpoint), on an external drive, page cache cleared before each run. Shared divided by
+fast; 1.00 is the same speed.
+
+| Model | Short decode | Short prefill | 20k decode | 20k prefill |
+|---|---:|---:|---:|---:|
+| Gemma 4 26B | 1.09 | 0.96 | 1.17 | 0.99 |
+| Qwen3.6-35B | 0.85 | 0.89 | 0.92 | 0.97 |
+
+The replies were identical in every run.

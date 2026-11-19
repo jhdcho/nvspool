@@ -1,0 +1,59 @@
+"""solera <command>   (or python -m solera <command>)
+
+    inspect <checkpoint>          fit report from config and headers only
+    pack <checkpoint> <out>       build the packed directory, then verify it
+    index <checkpoint> <out> [--side]  like pack, but no experts.bin: experts stream from the checkpoint
+                                  (the shared copy); --side also packs scales and biases (~6%) into side.bin
+    verify <packed>               40 random records against the source
+    run [model[:strategy]]        terminal chat (/set strategy, /stats, /clear, /bye)
+    serve [model] [--port 11500]  OpenAI-compatible server
+        run and serve: --storage fast (default) | shared, --from <checkpoint or copy>,
+        --store-dir <dir>, --side   (see src/solera/storage.py)
+    ps [--port 11500]             what the running server holds, and its last request
+"""
+
+import sys
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "inspect":
+        from solera.inspect import inspect, print_report
+        print_report(inspect(rest[0]))
+    elif cmd == "pack":
+        from solera.store import pack, verify
+        pack(rest[0], rest[1])
+        if not verify(rest[1])["passed"]:
+            sys.exit(1)
+    elif cmd == "index":
+        from solera.store import index, verify
+        index(rest[0], rest[1], side="--side" in rest[2:])
+        if not verify(rest[1])["passed"]:
+            sys.exit(1)
+    elif cmd == "verify":
+        from solera.store import verify
+        if not verify(rest[0])["passed"]:
+            sys.exit(1)
+    elif cmd == "run":
+        from solera.chat import main as run
+        run(rest)
+    elif cmd == "serve":
+        from solera.serve import main as serve
+        serve(rest)
+    elif cmd == "ps":
+        from solera.serve import ps_main
+        ps_main(rest)
+    else:
+        raise SystemExit(f"unknown command {cmd!r}\n{__doc__}")
+
+
+def cli():
+    """Console-script entry point (pyproject.toml `solera`): same as python -m solera."""
+    main(sys.argv[1:])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
