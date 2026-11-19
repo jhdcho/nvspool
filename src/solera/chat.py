@@ -132,6 +132,10 @@ class Engine:
     def set_strategy(self, s):
         if s not in self.p.strategies:
             raise ValueError(f"unknown strategy {s!r}; use one of {', '.join(self.p.strategies)}")
+        if s == "exact" and self.strategy != "exact":
+            # Lossy strategies produce prompt+reply KV states with substituted experts; clear prefix
+            # cache when entering exact so continuations never reuse approximate KV states.
+            self.session.clear_prefix()
         self.rt.policy.set_strategy(s)     # safe between requests: the pool does not depend on it
         k = prefetch_for(self.p, s)
         if k != self.rt.prefetch_k:          # e.g. off for fill71, back on for top4

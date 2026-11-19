@@ -95,6 +95,7 @@ const stopBtn = document.getElementById("stop");
 const form = document.getElementById("form");
 let messages = [];
 let controller = null;
+let chatEpoch = 0;
 
 async function refreshMeta() {
   try {
@@ -132,7 +133,11 @@ function appendBubble(role, text) {
 }
 
 document.getElementById("clear").onclick = () => {
+  chatEpoch += 1;
   if (controller) controller.abort();
+  controller = null;
+  sendBtn.disabled = false;
+  stopBtn.hidden = true;
   messages = [];
   chat.innerHTML = "";
   chat.appendChild(empty);
@@ -142,7 +147,7 @@ document.getElementById("clear").onclick = () => {
 stopBtn.onclick = () => { if (controller) controller.abort(); };
 
 input.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey) {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault();
     form.requestSubmit();
   }
@@ -153,11 +158,13 @@ form.addEventListener("submit", async (e) => {
   const text = input.value.trim();
   if (!text || controller) return;
   input.value = "";
+  const epoch = chatEpoch;
   messages.push({ role: "user", content: text });
   appendBubble("user", text);
   const replyEl = appendBubble("assistant", "…");
   let replyText = "";
-  controller = new AbortController();
+  const ctrl = new AbortController();
+  controller = ctrl;
   sendBtn.disabled = true;
   stopBtn.hidden = false;
   try {
@@ -165,7 +172,7 @@ form.addEventListener("submit", async (e) => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model: modelSel.value || undefined, messages, stream: true }),
-      signal: controller.signal,
+      signal: ctrl.signal,
     });
     if (!res.ok) throw new Error("HTTP " + res.status + ": " + await res.text());
     const reader = res.body.getReader();
@@ -173,7 +180,7 @@ form.addEventListener("submit", async (e) => {
     let buf = "";
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done || epoch !== chatEpoch) break;
       buf += dec.decode(value, { stream: true });
       const lines = buf.split("\\n");
       buf = lines.pop() || "";
@@ -184,15 +191,18 @@ form.addEventListener("submit", async (e) => {
         const obj = JSON.parse(payload);
         if (obj.error) throw new Error(obj.error.message || "server error");
         const delta = obj.choices?.[0]?.delta?.content;
-        if (delta) {
+        if (delta && epoch === chatEpoch) {
           replyText += delta;
           replyEl.textContent = replyText;
           chat.scrollTop = chat.scrollHeight;
         }
       }
     }
-    messages.push({ role: "assistant", content: replyText });
+    if (epoch === chatEpoch) {
+      messages.push({ role: "assistant", content: replyText });
+    }
   } catch (err) {
+    if (epoch !== chatEpoch) return;
     if (err.name !== "AbortError") {
       replyEl.className = "msg error";
       replyEl.textContent = String(err.message || err);
@@ -200,10 +210,12 @@ form.addEventListener("submit", async (e) => {
       messages.push({ role: "assistant", content: replyText });
     }
   } finally {
-    controller = null;
-    sendBtn.disabled = false;
-    stopBtn.hidden = true;
-    refreshMeta();
+    if (epoch === chatEpoch) {
+      controller = null;
+      sendBtn.disabled = false;
+      stopBtn.hidden = true;
+      refreshMeta();
+    }
   }
 });
 

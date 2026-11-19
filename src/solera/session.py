@@ -53,10 +53,18 @@ class Session:
     def __init__(self, rt, chunk=4096, prefix_entries=4, prefix_bytes=2 * 2**30, eos=None):
         self.rt, self.model, self.tokenizer = rt, rt.model, rt.tokenizer
         self.chunk = int(chunk)
+        self._prefix_entries, self._prefix_bytes = prefix_entries, prefix_bytes
         self.prefix = LRUPromptCache(max_size=prefix_entries, max_bytes=prefix_bytes) if prefix_entries else None
         if eos is None:
             eos = eos_ids(self.tokenizer)
         self.eos = set(eos)
+
+    def clear_prefix(self):
+        """Drop stored KV prefix caches while keeping the expert pool warm."""
+        if self._prefix_entries:
+            self.prefix = LRUPromptCache(max_size=self._prefix_entries, max_bytes=self._prefix_bytes)
+        else:
+            self.prefix = None
 
     # ----- prefill ---------------------------------------------------------------
     def prefill(self, ids, snapshot_at=None):

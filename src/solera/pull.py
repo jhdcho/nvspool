@@ -1,6 +1,6 @@
 """Download or locate an MLX 4-bit checkpoint and prepare it for Solera.
 
-    solera pull qwen36-35b                         # download (or reuse local copy) + fast pack + verify
+    solera pull qwen36-35b                         # download (or reuse verified local copy) + fast pack + verify
     solera pull gemma4-26b --storage shared        # download + index (~1.3 GB, keeps standard format)
     solera pull qwen36-35b --find                  # search LM Studio / HF cache for an existing copy
     solera pull qwen36-35b --download-only         # download standard checkpoint only (no pack/index)
@@ -9,6 +9,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -26,11 +27,14 @@ def _default_search_roots():
     ]
 
 
-def _config_model_types(cfg_path):
+def _read_config(cfg_path):
     try:
-        cfg = json.loads(Path(cfg_path).read_text())
+        return json.loads(Path(cfg_path).read_text())
     except (OSError, json.JSONDecodeError):
-        return set()
+        return None
+
+
+def _config_model_types(cfg):
     found = set()
     if isinstance(cfg.get("model_type"), str):
         found.add(cfg["model_type"])
@@ -40,23 +44,57 @@ def _config_model_types(cfg_path):
     return found
 
 
+def _is_supported_4bit(cfg):
+    """Verify MLX 4-bit affine quantization before auto-reusing an existing local checkpoint."""
+    q = cfg.get("quantization") or cfg.get("quantization_config")
+    if not isinstance(q, dict):
+        return False
+    return q.get("bits") == 4
+
+
+def _identity_slug(repo_id):
+    """Core checkpoint name used to avoid reusing a different size or fine-tune of the same family.
+
+    e.g. 'mlx-community/Qwen3.6-35B-A3B-4bit' -> 'qwen3.6-35b-a3b'
+         'mlx-community/gemma-4-26b-a4b-it-4bit' -> 'gemma-4-26b-a4b-it'
+         'mlx-community/GLM-4.7-Flash-4bit' -> 'glm-4.7-flash'
+    """
+    name = (repo_id or "").rsplit("/", 1)[-1].lower()
+    for suffix in ("-mlx-4bit", "-4bit"):
+        if name.endswith(suffix):
+            name = name[:-len(suffix)]
+            break
+    return name
+
+
+def _path_matches_identity(path, profile):
+    slug = _identity_slug(profile.repo)
+    if not slug:
+        return False
+    norm_path = re.sub(r"[^a-z0-9.]+", "-", str(path).lower())
+    norm_slug = re.sub(r"[^a-z0-9.]+", "-", slug)
+    return norm_slug in norm_path
+
+
 def _is_complete_checkpoint(d):
+    """Require an indexed sharded checkpoint (`model.safetensors.index.json`) with every shard present,
+    since `store.verify()` reads `model.safetensors.index.json`."""
     d = Path(d)
     if not (d / "config.json").is_file() or storage.kind(d) is not None:
         return False
     idx = d / "model.safetensors.index.json"
-    if idx.is_file():
-        try:
-            shards = set(json.loads(idx.read_text()).get("weight_map", {}).values())
-            return bool(shards) and all((d / s).exists() for s in shards)
-        except (OSError, json.JSONDecodeError):
-            return False
-    return any(d.glob("*.safetensors"))
+    if not idx.is_file():
+        return False
+    try:
+        shards = set(json.loads(idx.read_text()).get("weight_map", {}).values())
+        return bool(shards) and all((d / s).exists() for s in shards)
+    except (OSError, json.JSONDecodeError):
+        return False
 
 
 def find_existing(profile, search_roots=None):
     """Search standard local model folders (LM Studio, Hugging Face cache, $SOLERA_HOME/downloads)
-    for a complete checkpoint matching `profile.model_types`."""
+    for a verified 4-bit indexed checkpoint matching `profile`'s family and checkpoint identity."""
     want = set(profile.model_types or ())
     if not want:
         return []
@@ -74,7 +112,10 @@ def find_existing(profile, search_roots=None):
             if "config.json" not in filenames:
                 continue
             p = Path(dirpath)
-            if not (want & _config_model_types(p / "config.json")):
+            if not _path_matches_identity(p, profile):
+                continue
+            cfg = _read_config(p / "config.json")
+            if cfg is None or not (want & _config_model_types(cfg)) or not _is_supported_4bit(cfg):
                 continue
             if not _is_complete_checkpoint(p):
                 continue
@@ -111,6 +152,7 @@ def pull(
     force_download=False,
     search_roots=None,
     download_fn=_default_download,
+    free_gb_fn=_free_gb,
     log=print,
 ):
     """Download (or reuse) a checkpoint for `model` and set up Solera's fast or shared store."""
@@ -118,15 +160,22 @@ def pull(
     if storage_mode not in storage.STORAGES:
         raise SystemExit(f"--storage {storage_mode!r}: use fast or shared")
 
+    explicit_selector = bool(repo or revision or force_download)
     out_dir = Path(store_dir or storage.default_dir(p, storage_mode)).expanduser()
+
     if not download_only and out_dir.exists() and storage.kind(out_dir) == storage_mode:
+        if explicit_selector:
+            raise SystemExit(
+                f"{out_dir} already holds a {storage_mode} copy; pass a fresh --store-dir when using "
+                "--repo, --revision, or --force-download"
+            )
         log(f"{p.name}: {storage_mode} copy already ready at {out_dir}")
         return str(out_dir)
 
     src = None
-    downloaded_by_us = False
+    owned_dl_dir = False
 
-    if not force_download and not download_only:
+    if not explicit_selector and not download_only:
         existing = find_existing(p, search_roots=search_roots)
         if existing:
             src = existing[0]
@@ -139,16 +188,18 @@ def pull(
         dl_dir = Path(download_dir or (home() / "downloads" / p.name)).expanduser()
         need_gb = p.size_gb * (2.0 if (storage_mode == "fast" and not download_only) else 1.1)
         if need_gb > 0:
-            free = _free_gb(dl_dir)
+            free = free_gb_fn(dl_dir)
             if free < need_gb:
                 raise SystemExit(
                     f"not enough free space at {dl_dir}: need about {need_gb:.1f} GB, have {free:.1f} GB free"
                 )
+        # Only mark the download directory as owned by this invocation if it did not already exist,
+        # so we never delete pre-existing user files or a checkpoint backing a shared store.
+        owned_dl_dir = not dl_dir.exists()
         dl_dir.mkdir(parents=True, exist_ok=True)
         log(f"downloading {repo_id} -> {dl_dir}")
         download_fn(repo_id, dl_dir, revision)
         src = dl_dir
-        downloaded_by_us = True
 
     if download_only:
         log(f"downloaded standard checkpoint to {src}")
@@ -156,9 +207,7 @@ def pull(
 
     ready = storage.ensure(p, storage=storage_mode, src=str(src), out=str(out_dir), side=side, log=log)
 
-    # For a fast copy made from our own download, remove the temporary download once verified
-    # unless the user asked to keep it. Never delete a shared copy's source or an existing user copy.
-    if downloaded_by_us and storage_mode == "fast" and not keep_download:
+    if owned_dl_dir and storage_mode == "fast" and not keep_download:
         shutil.rmtree(src, ignore_errors=True)
         log(f"removed temporary download {src} (use --keep-download to keep both)")
 
@@ -169,7 +218,7 @@ def pull(
 def main(argv):
     ap = argparse.ArgumentParser(
         prog="solera pull",
-        description="Download (or locate) a 4-bit MLX checkpoint and prepare it for `solera run` / `solera serve`.",
+        description="Download (or locate) a 4-bit MLX checkpoint and prepare it for `solera run` / `solera app` / `solera serve`.",
     )
     ap.add_argument("model", nargs="?", default="qwen36-35b", help="profile name (qwen36-35b, gemma4-26b, glm47-flash)")
     ap.add_argument("--repo", help="override Hugging Face repository id")

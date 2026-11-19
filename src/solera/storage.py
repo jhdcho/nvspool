@@ -75,7 +75,14 @@ def ensure(profile, storage="fast", src=None, out=None, side=False, log=print):
     else:
         log(f"setting up {out} to read {src} in place (about 1.3 GB; one time)")
         index(src, out, log=log, side=side)
-    if not verify(out, log=log)["passed"]:
+    manifest = Path(out) / "manifest.json"
+    try:
+        passed = bool(verify(out, log=log)["passed"])
+    except BaseException:
+        manifest.unlink(missing_ok=True)
+        raise
+    if not passed:
+        manifest.unlink(missing_ok=True)
         raise SystemExit(f"{out}: check after setup failed")
     return out
 

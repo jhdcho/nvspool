@@ -176,14 +176,23 @@ def create_app(worker):
             return _error(400, str(err))
         except ValueError as err:
             return _error(400, str(err))
+        def _num(val, cast, default=None):
+            if val is None:
+                return default
+            if isinstance(val, bool):
+                raise ValueError("boolean is not a number")
+            return cast(val)
+
         try:
-            max_tokens = body.get("max_completion_tokens") or body.get("max_tokens")
-            max_tokens = int(max_tokens) if max_tokens is not None else None
-            temperature = float(body.get("temperature") or 0.0)
-            top_p = float(body.get("top_p") or 1.0)
-            seed = int(body.get("seed") or 0)
+            raw_mt = body["max_completion_tokens"] if body.get("max_completion_tokens") is not None else body.get("max_tokens")
+            max_tokens = _num(raw_mt, int, None)
+            temperature = _num(body.get("temperature"), float, 0.0)
+            top_p = _num(body.get("top_p"), float, 1.0)
+            seed = _num(body.get("seed"), int, 0)
         except (TypeError, ValueError):
             return _error(400, "max_tokens, temperature, top_p and seed must be numbers")
+        if max_tokens is not None and max_tokens <= 0:
+            return _error(400, "max_tokens must be a positive integer")
         if stop is not None and not (isinstance(stop, list) and all(isinstance(x, str) for x in stop)):
             return _error(400, "stop must be a string or a list of strings")
         args = {"messages": messages, "tools": tools, "strategy": tag or e.p.strategy,   # no tag: the profile default, not the last request's
