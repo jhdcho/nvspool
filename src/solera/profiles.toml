@@ -24,7 +24,7 @@ fast_decode = true       # one copy per expert, one sync per layer; ignored on p
 
 [gemma4-26b]
 packed = "models/gemma4-26b"
-strategies = ["exact", "top4", "top50"]                  # 8 picks: top4 = top50 = 4 of 8
+strategies = ["exact", "top4"]                           # 8 picks; top4 = the top 4
 strategy = "top4"
 ram_gb = 10
 tiers = { "10" = 50, "8" = 35, "6" = 20 }
@@ -42,8 +42,8 @@ fast_decode = true
 
 [glm47-flash]
 packed = "models/glm47-flash"
-strategies = ["exact", "top50"]                          # 4 picks: top50 = 2 of 4 (top4 would be exact)
-strategy = "top50"
+strategies = ["exact", "top2"]                           # 4 picks; top2 = the top 2 (top4 would be exact)
+strategy = "top2"
 ram_gb = 10
 tiers = { "10" = 20 }
 prefix_cache_gb = 1.0

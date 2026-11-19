@@ -99,7 +99,18 @@ def _tool_calls(engine, texts, tools, streaming):
     if not texts:
         return []
     from mlx_lm.server import ToolCallFormatter
-    return ToolCallFormatter(engine.tok.tool_parser, tools, streaming)(list(texts))
+    parser = engine.tok.tool_parser
+
+    def lenient(text, tools):
+        # mlx-lm converts each argument by the tool's schema type and raises on values that don't
+        # fit (a shell command for a parameter typed ["string", "null"] goes to ast.literal_eval).
+        # Raised inside a stream, that drops the connection. Fall back to plain string arguments.
+        try:
+            return parser(text, tools)
+        except Exception:
+            return parser(text, None)
+
+    return ToolCallFormatter(lenient, tools, streaming)(list(texts))
 
 
 def create_app(worker):

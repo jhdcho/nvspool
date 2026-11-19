@@ -4,8 +4,9 @@ Given one layer's pool state, the router scores and the model's own top-k
 picks, decide which experts to fetch, which to evict, and which to use.
 Strategies: exact, top_r, fill.
 
-Strategy names: `exact`, `top6`/`top4` (aliases of `top75`/`top50` on 8-pick
-models: read the top ceil(f*k) picks), `fill` (`fill71` = fill at cap 71).
+Strategy names: `exact`, `topN` (read the router's top N picks: `top6`, `top4`, `top2`; the
+fraction forms `top25`/`top50`/`top75` read ceil(f*k) and are kept for old runs),
+`fill` (`fill71` = fill at cap 71).
 """
 
 import math

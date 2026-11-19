@@ -26,9 +26,8 @@ def model_dir(value):
     p = Path(value).expanduser()
     return str(p if p.is_absolute() else home() / p)
 # every strategy tag any profile may offer; a profile lists its own in `strategies`.
-# topN with N in 25/50/75 keeps ceil(N% of the model's picks); top4/top6 keep 4/6 picks
-# (Qwen and Gemma pick 8, so top4 = top50 there; GLM picks 4, so its tag is top50).
-STRATEGIES = ("exact", "top6", "top4", "top50", "fill71")
+# topN reads the router's top N picks (Qwen and Gemma pick 8; GLM picks 4, so it offers top2).
+STRATEGIES = ("exact", "top6", "top4", "top2", "fill71")
 TIER_CAP = {10: 71, 15: 136}      # Qwen3.6-35B-A3B; the default for profiles without `tiers`
 
 

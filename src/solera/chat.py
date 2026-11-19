@@ -94,6 +94,13 @@ def split_tool_blocks(text, start, end, final=False):
     return "".join(visible), calls, False
 
 
+# Reasoning blocks some chat templates leave for the model to write. Gemma 4 adds the empty
+# thought block itself on normal turns but not after a tool result, so the model writes
+# `<|channel>thought\n<channel|>` into the reply. Hidden from the reply text like tool blocks
+# (raw_text keeps them; the template strips them from history).
+HIDDEN_BLOCKS = (("<|channel>", "<channel|>"),)
+
+
 class Engine:
     """One model, one request at a time."""
 
@@ -116,6 +123,8 @@ class Engine:
             raise ValueError(f"prefill must be layer_major or chunk_major, not {profile.prefill!r}")
         self.strategy = profile.strategy
         rt.policy.set_strategy(self.strategy)
+        vocab = self.tok.get_vocab()
+        self.hidden = [(a, b) for a, b in HIDDEN_BLOCKS if a in vocab and b in vocab]
         self.last = None
         self.requests = 0
         self.started = time.time()
@@ -163,9 +172,11 @@ class Engine:
                 cut = [t.find(s) for s in stop_strings if s and s in t]
                 if cut:
                     t, state["hit_stop"] = t[:min(cut)], True
-            if start:
-                return (*split_tool_blocks(t, start, end, final=final or state["hit_stop"]), t)
-            return t, [], False, t
+            fin = final or state["hit_stop"]
+            vis, calls, open_ = split_tool_blocks(t, start, end, final=fin) if start else (t, [], False)
+            for hs, he in self.hidden:
+                vis = split_tool_blocks(vis, hs, he, final=fin)[0]
+            return vis, calls, open_, t
 
         def on_token(out):
             detok.add_token(out[-1])

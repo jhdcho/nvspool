@@ -45,7 +45,7 @@ same-memory comparison.
 
 ## Gemma 4 26B-A4B and GLM-4.7-Flash
 
-50-item subsets. Gemma at `top4`; GLM at `exact` (all picks read) and `top50` (top 2 of 4).
+50-item subsets. Gemma at `top4`; GLM at `exact` (all picks read) and `top2` (top 2 of 4; called `top50` when measured).
 
 | Model | Run | IFEval strict | MMLU-Pro | Decode tok/s |
 |---|---|---:|---:|---:|
@@ -55,10 +55,10 @@ same-memory comparison.
 | | Solera 6 GB | 47 | – | 17 |
 | GLM-4.7-Flash | whole model | 38 | 23 | 70–75 |
 | | Solera `exact` | 38 | 23 | 9–13 |
-| | Solera `top50` | 41 | 25 | 14–20 |
+| | Solera `top2` | 41 | 25 | 14–20 |
 
 Under `exact`, GLM's 50 IFEval replies were identical to the whole model's. GLM's whole model cuts
-off or loops on about a third of the IFEval prompts; `top50`'s higher score comes mostly from
+off or loops on about a third of the IFEval prompts; `top2`'s higher score comes mostly from
 finishing more replies, not from better answers.
 
 ## Storage: fast copy against shared copy

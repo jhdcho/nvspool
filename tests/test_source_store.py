@@ -138,7 +138,8 @@ def test_source(name, side=False, part_reads="serial"):
         lm_out = {}
         for tag, path in (("packed", pk), ("indexed", ix)):
             rt = _open(path, cap)
-            s = LM.LayerMajorSession(rt, chunk=32, eos=[], prefix_entries=0, prefetch_min=0)
+            s = LM.LayerMajorSession(rt, chunk=32, eos=[], prefix_entries=0, prefetch_min=0,
+                                     deterministic=True)   # bit-exact compare needs the fixed sum order (the profiles default)
             lm_out[tag], steps = rt_greedy(rt, ids, NEW, chunk=32, session=s)
             lm_out[tag + "_logits"] = np.stack(steps)
             rt.store.close()

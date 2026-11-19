@@ -13,7 +13,7 @@ quantized 4-bit g64 (Gemma's router 8-bit, as in the real checkpoint), the rest 
    pool and policy agree. Paths A, C and fast C.
 3. Decode prefetch under `exact` (k = 2, 4): identical tokens and bit-identical logits to
    prefetch off; prefetches issued.
-4. `top50` (Gemma: 4 of 8, GLM: 2 of 4): runs, the pool stays within the cap at every layer
+4. the lossy default (Gemma `top4`: 4 of 8; GLM `top2`: 2 of 4): runs, the pool stays within the cap at every layer
    (checked every token), some picks are missing. With prefetch k2 too.
 5. The real path: tiny checkpoint saved, packed, verified, opened by core.Runtime (ExpertStore
    reads); `exact` gives the stock tokens. Writes only to a temporary directory.
@@ -109,9 +109,9 @@ def tiny_glm(seed=0):
 
 
 FAMS = {
-    # name: (builder, adapter, experts, picks, cap, top50 strategy)
-    "gemma4": (tiny_gemma, "gemma4_router", 32, 8, 12, "top50"),
-    "glm": (tiny_glm, "glm_sigmoid", 16, 4, 6, "top50"),
+    # name: (builder, adapter, experts, picks, cap, lossy strategy)
+    "gemma4": (tiny_gemma, "gemma4_router", 32, 8, 12, "top4"),
+    "glm": (tiny_glm, "glm_sigmoid", 16, 4, 6, "top2"),
 }
 
 
@@ -323,8 +323,8 @@ def test_prefetch_exact(name):
     return res
 
 
-# ----- 4. top50 runs under the cap ----------------------------------------------------
-def test_top50(name):
+# ----- 4. the lossy strategy runs under the cap ----------------------------------------------------
+def test_lossy(name):
     builder, strat = FAMS[name][0], FAMS[name][5]
     ids = np.random.default_rng(13).integers(0, 256, 80).tolist()
     res = {}
@@ -336,7 +336,7 @@ def test_top50(name):
         rt.check_pools()
         res[f"k{k}"] = {"picks_missing_per_token": float(np.mean(rt.missing)), "peak": peak(rt),
                         "kept_per_layer": rt.policy.r}
-    assert res["k0"]["picks_missing_per_token"] > 0, "top50 never dropped a pick: the test does not test it"
+    assert res["k0"]["picks_missing_per_token"] > 0, "the lossy strategy never dropped a pick: the test does not test it"
     return res
 
 
@@ -388,7 +388,7 @@ if __name__ == "__main__":
     import json
     out = {}
     for name in FAMS:
-        for t in (test_adapters, test_exact, test_stock_bitwise, test_layer_major, test_prefetch_exact, test_top50, test_packed):
+        for t in (test_adapters, test_exact, test_stock_bitwise, test_layer_major, test_prefetch_exact, test_lossy, test_packed):
             out[f"{name}.{t.__name__}"] = t(name)
             print(name, t.__name__, "ok", flush=True)
     print(json.dumps(out, indent=1))

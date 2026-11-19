@@ -57,7 +57,7 @@ class GlmSigmoid:
 
     Picks and stock weights come from mlx-lm's own group_expert_select, which is mx.compile'd:
     the same ops uncompiled differ in the last float32 bit (2026-11-18 diagnosis), so `gates`
-    here is (raw logits, stock picks, stock weights). Weights for a subset of the picks (top50)
+    here is (raw logits, stock picks, stock weights). Weights for a subset of the picks (top4, top2)
     are computed as before from the unbiased sigmoid."""
 
     name = "glm_sigmoid"

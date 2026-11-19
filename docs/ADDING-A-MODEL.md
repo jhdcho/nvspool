@@ -18,7 +18,7 @@ per-layer pool. A model is supported once the runtime can:
 | Level | What works | What you write |
 |---|---|---|
 | **1: exact** | The model's own router decides; missing experts are read from SSD before the layer runs. The output is the same as the stock model. | Usually nothing beyond the `inspect` checks (section 3). |
-| **2: pooled strategies** | `top4`, `top50` and the like: the runtime may serve some picks from experts already in memory. Also decode prefetch. | A router adapter (section 4) and a profile (section 5). |
+| **2: pooled strategies** | `top4`, `top2` and the like: the runtime may serve some picks from experts already in memory. Also decode prefetch. | A router adapter (section 4) and a profile (section 5). |
 
 Get Level 1 working and verified before starting Level 2.
 
@@ -135,9 +135,9 @@ the MoE block's `__call__` with `Runtime.block_call`, which calls:
   `<experts prefix minus last part>.router`. If your model names it differently, change that
   line.
 
-**Strategy names.** `top4` is an absolute count (4 picks); `top50` is half the picks, rounded
-up. On a model with 4 picks per token, `top4` equals `exact`, so offer `top50` instead. The
-list is `STRATEGIES` in `src/solera/profile.py`.
+**Strategy names.** `topN` reads the router's top N picks: `top4` is 4 picks, `top2` is 2. Offer
+only tags that differ from `exact` and from each other: on a model with 4 picks per token, `top4`
+equals `exact`, so offer `top2`. The list is `STRATEGIES` in `src/solera/profile.py`.
 
 ## 5. A profile (`src/solera/profiles.toml`)
 
@@ -170,7 +170,7 @@ the existing Gemma 4 and GLM cases as templates:
    - **exact:** the same generated tokens as the stock model, on every kernel path (A, C,
      fast C);
    - **prefetch under exact:** bit-identical output with prefetch on;
-   - **a lossy strategy** (`top50`): runs and produces finite output;
+   - **a lossy strategy** (`top4`, or `top2` on a 4-pick model): runs and produces finite output;
    - **the real path** (`test_packed`): save the tiny model as a checkpoint, then `pack` and
      `verify` it, and open it with `core.Runtime`. `exact` must give the stock tokens. The
      other tests use an in-memory store, which cannot catch packing or layer-numbering
