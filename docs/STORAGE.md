@@ -1,0 +1,44 @@
+# Storage: fast copy or shared copy
+
+Solera streams experts from disk, from one of two kinds of model directory. Both give identical
+output (every expert record compared byte for byte, and identical replies); they differ in speed
+and space.
+
+| | Fast copy (default) | Shared copy |
+|---|---|---|
+| What it is | Solera's own format: the experts rewritten into one page-aligned `experts.bin`, one read per expert | Reads the experts straight from the checkpoint you already have; Solera keeps only a small core copy |
+| Extra space | About the model's size (Qwen3.6 about 18 GB, Gemma 4 about 13 GB) | About 1.3 GB (3.2 GB for Qwen3.6 with `--side`) |
+| Speed | Full speed | Gemma 4 about the same; Qwen3.6 about 15% slower decode on short prompts, 8% at 20k |
+| Other apps (LM Studio, …) | Can't open it; they keep their own copy | Unchanged; both use the same files |
+
+Speeds are from the cold-cache comparison in [BENCHMARKS.md](BENCHMARKS.md#storage-fast-copy-against-shared-copy).
+
+```bash
+solera run qwen36-35b --from <checkpoint>                     # makes the fast copy the first time, then reuses it
+solera run qwen36-35b --storage shared --from <checkpoint>    # makes <model dir>-shared (about 1.3 GB) once
+solera run qwen36-35b --storage shared                        # later runs: no --from needed
+```
+
+- `--from` also takes a directory Solera already made (fast or shared); it is used as it is.
+- `--store-dir <dir>` chooses where the copy goes (default: under `$SOLERA_HOME/models/`).
+- `--side` (shared only) also copies scales and biases, about 6% of the expert bytes, so each
+  expert needs 4 reads instead of 9.
+- Nothing is overwritten: a directory that already holds something else is an error.
+- A shared copy checks the checkpoint's file sizes and modification times each time it opens, and
+  refuses to run if they changed. Set it up again after moving or updating the checkpoint.
+
+The lower-level commands:
+
+```bash
+solera pack <checkpoint> <out>
+```
+
+```bash
+solera index <checkpoint> <out> [--side]
+```
+
+```bash
+solera verify <dir>
+```
+
+A shared copy reads an expert's parts in parallel; `RT_PART_READS=serial` turns that off.

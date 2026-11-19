@@ -1,0 +1,8 @@
+Solera (solera-llm)
+Copyright 2026 Jason Cho
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It bundles no third-party code. At run time it uses MLX and mlx-lm (MIT) and NumPy (BSD-3-Clause);
+the optional server uses FastAPI and Uvicorn (MIT and BSD-3-Clause). Model weights are downloaded
+separately by the user and keep their own licences.
