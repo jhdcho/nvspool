@@ -199,6 +199,7 @@ def test_session():
     rt2 = TestRuntime([l.mlp for l in m2.model.layers], cap=12, model=m2)
     out_b_fresh, _ = Session(rt2, chunk=64, eos=[], prefix_entries=0).generate(ids_b, 12)
     same_b = out_b == out_b_fresh
+    assert same_b, ("second reply differs with the prefix cache", out_b, out_b_fresh)
     return {"last_logit_rel_err_vs_stepped": round(err, 5),
             "reply_vs_stock_chunked": out_a == ref_chunked,
             "reply_tokens_agreeing_with_stock_stepped": f"{agree_stepped}/12",

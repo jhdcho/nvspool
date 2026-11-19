@@ -81,6 +81,7 @@ def test_turns():
     fresh = tiny_engine()
     fresh.session.prefix = None
     rf = fresh.complete(msgs2, max_tokens=24)
+    assert r2["ids"] == rf["ids"], ("turn 2 differs with the prefix cache", r2["ids"], rf["ids"])
 
     # a third turn, with a strategy switch between requests
     msgs3 = msgs2 + [{"role": "assistant", "content": r2["raw_text"]},
@@ -192,6 +193,9 @@ def test_server():
 
     bad = c.post("/v1/chat/completions", json={"model": "other", "messages": msgs})
     assert bad.status_code == 404
+    for field, value in (("temperature", "invalid"), ("max_tokens", [1]), ("stop", [1])):
+        bad = c.post("/v1/chat/completions", json={"model": "tiny", "messages": msgs, field: value})
+        assert bad.status_code == 400 and bad.json()["error"]["type"] == "invalid_request_error", (field, bad.text)
     img = c.post("/v1/chat/completions", json={"model": "tiny", "messages": [{"role": "user", "content": [
         {"type": "text", "text": "what is this"}, {"type": "image_url", "image_url": {"url": "data:,"}}]}]})
     assert img.status_code == 400 and "vision" in img.json()["error"]["message"]
@@ -221,12 +225,43 @@ def test_server():
     return "ok"
 
 
+def test_stop_strings():
+    """A stop string split across tokens never reaches the stream, stop strings end generation
+    without a text callback too, and an unfinished hidden block stays hidden."""
+    from solera.chat import prefetch_for
+    eng = tiny_engine()
+    msgs = [{"role": "user", "content": "Hi"}]
+    text = "hello END world and more words after it"
+    fake_generate(eng, text)
+    total = len(eng.tok.encode(text, add_special_tokens=False))
+    got = []
+    r = eng.complete(msgs, max_tokens=100, stop_strings=["END"], on_text=got.append)
+    assert "".join(got) == r["content"] == "hello ", (got, r["content"])
+    r = eng.complete(msgs, max_tokens=100, stop_strings=["END"])
+    assert r["content"] == "hello " and len(r["ids"]) < total and r["finish_reason"] == "stop", r
+    eng.hidden = [("<think>", "</think>")]
+    fake_generate(eng, "<think>still thinking when the limit hits")
+    got = []
+    r = eng.complete(msgs, max_tokens=100, on_text=got.append)
+    assert r["content"] == "" and "".join(got) == "", (r["content"], got)
+    fake_generate(eng, "<think>done</think>The answer.")
+    assert eng.complete(msgs, max_tokens=100)["content"] == "The answer."
+
+    p = Profile(name="t", packed="", strategy="top4", path="C", decode_prefetch=4)
+    assert prefetch_for(p, "top4") == 4 and prefetch_for(p, "exact") == 4
+    assert prefetch_for(p, "fill71") == 0
+    p.path = "A"
+    assert prefetch_for(p, "top4") == 0
+    return "ok"
+
+
 if __name__ == "__main__":
     if not (PACKED / "tokenizer.json").exists():
         raise SystemExit(f"skipped: needs the Qwen3.6 tokenizer in {PACKED} (set SOLERA_HOME)")
     print("split", test_split())
     print("turns", test_turns())
     print("stop", test_stop_and_cancel())
+    print("stop strings", test_stop_strings())
     print("tool stream", test_tool_stream())
     print("repl", test_repl())
     print("server", test_server())

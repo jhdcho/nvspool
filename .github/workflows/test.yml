@@ -15,6 +15,8 @@ jobs:
       - run: uv sync --extra serve
       - run: uv run solera --help
       - run: |
-          for t in test_small test_sweep test_attention test_prefetch test_decode_fast test_layermajor test_families test_source_store test_storage; do
+          for f in tests/test_*.py; do
+            t=$(basename "$f" .py)
+            echo "== $t"
             uv run python -m tests.$t
           done

@@ -65,6 +65,9 @@ class Worker(threading.Thread):
             job = self.jobs.get()
             if job is None:
                 return
+            if job.cancel.is_set():       # the client left while this job waited in the queue
+                job.emit(DONE)
+                continue
             self.busy = True
             try:
                 job.args["on_text"] = lambda t: job.emit(("text", t))
@@ -173,10 +176,19 @@ def create_app(worker):
             return _error(400, str(err))
         except ValueError as err:
             return _error(400, str(err))
+        try:
+            max_tokens = body.get("max_completion_tokens") or body.get("max_tokens")
+            max_tokens = int(max_tokens) if max_tokens is not None else None
+            temperature = float(body.get("temperature") or 0.0)
+            top_p = float(body.get("top_p") or 1.0)
+            seed = int(body.get("seed") or 0)
+        except (TypeError, ValueError):
+            return _error(400, "max_tokens, temperature, top_p and seed must be numbers")
+        if stop is not None and not (isinstance(stop, list) and all(isinstance(x, str) for x in stop)):
+            return _error(400, "stop must be a string or a list of strings")
         args = {"messages": messages, "tools": tools, "strategy": tag or e.p.strategy,   # no tag: the profile default, not the last request's
-                "max_tokens": body.get("max_completion_tokens") or body.get("max_tokens"),
-                "temperature": float(body.get("temperature") or 0.0), "top_p": float(body.get("top_p") or 1.0),
-                "seed": body.get("seed") or 0, "stop_strings": stop}
+                "max_tokens": max_tokens, "temperature": temperature, "top_p": top_p,
+                "seed": seed, "stop_strings": stop}
         job = Job("chat", args, asyncio.get_running_loop())
         worker.submit(job)
         model = f"{name}:{tag or e.p.strategy}"

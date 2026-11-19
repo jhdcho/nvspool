@@ -133,6 +133,9 @@ class Engine:
         if s not in self.p.strategies:
             raise ValueError(f"unknown strategy {s!r}; use one of {', '.join(self.p.strategies)}")
         self.rt.policy.set_strategy(s)     # safe between requests: the pool does not depend on it
+        k = prefetch_for(self.p, s)
+        if k != self.rt.prefetch_k:          # e.g. off for fill71, back on for top4
+            self.rt._init_prefetch(k)
         self.strategy = s
 
     def render(self, messages, tools=None):
@@ -168,21 +171,31 @@ class Engine:
 
         def text_now(final=False):
             t = detok.text
-            if stop_strings:
-                cut = [t.find(s) for s in stop_strings if s and s in t]
+            stops = [s for s in (stop_strings or []) if s]
+            if stops:
+                cut = [t.find(s) for s in stops if s in t]
                 if cut:
                     t, state["hit_stop"] = t[:min(cut)], True
             fin = final or state["hit_stop"]
-            vis, calls, open_ = split_tool_blocks(t, start, end, final=fin) if start else (t, [], False)
+            shown = t
+            if stops and not fin:
+                # hold back a tail that may be the start of a stop string still arriving
+                hold = max((n for s in stops for n in range(min(len(s) - 1, len(t)), 0, -1)
+                            if s.startswith(t[-n:])), default=0)
+                shown = t[:len(t) - hold]
+            vis, calls, open_ = split_tool_blocks(shown, start, end, final=fin) if start else (shown, [], False)
             for hs, he in self.hidden:
-                vis = split_tool_blocks(vis, hs, he, final=fin)[0]
+                kept, _, unfinished = split_tool_blocks(vis, hs, he)
+                # a reasoning block cut off by the token limit or a stop stays hidden (unlike an
+                # unfinished tool call, which is given back as text)
+                vis = kept if (unfinished or not fin) else split_tool_blocks(vis, hs, he, final=True)[0]
             return vis, calls, open_, t
 
         def on_token(out):
             detok.add_token(out[-1])
-            if on_text:
+            if on_text or stop_strings:            # stop strings are checked on every token
                 vis = text_now()[0]
-                if len(vis) > len(state["sent"]):
+                if on_text and len(vis) > len(state["sent"]):
                     on_text(vis[len(state["sent"]):])
                     state["sent"] = vis
 
@@ -308,6 +321,13 @@ def repl(engine, max_tokens=None, temp=0.0, read=input, write=None):
               f"of {s['prompt_tokens']} in {s['prefill_seconds']:.1f} s]\n")
 
 
+def prefetch_for(profile, strategy):
+    """The profile's decode prefetch where it can run: path C with fast decode, exact or topN.
+    Off for fill strategies and paths A and B, so those advertised options still start."""
+    ok = profile.path == "C" and profile.fast_decode and not strategy.startswith("fill")
+    return profile.decode_prefetch if ok else 0
+
+
 def open_engine(model, cap=None, path=None, strategy=None, ram_gb=None, store=None):
     """store: a model directory to open instead of the profile's (solera.storage.ensure)."""
     from solera.core import Runtime
@@ -315,7 +335,7 @@ def open_engine(model, cap=None, path=None, strategy=None, ram_gb=None, store=No
     if store:
         p.packed = str(store)
     rt = Runtime(p.packed, cap=p.cap, strategy=p.strategy, path=p.path, width=p.window,
-                 fast=p.fast_decode and p.path == "C", prefetch=p.decode_prefetch)
+                 fast=p.fast_decode and p.path == "C", prefetch=prefetch_for(p, p.strategy))
     return Engine(rt, p)
 
 
