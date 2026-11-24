@@ -19,6 +19,7 @@ from mlx_lm.utils import _get_classes, load_tokenizer
 from solera import adapters
 from solera.policy import Policy
 from solera.pooled import PooledSwitchGLU, make_pooled_block, make_split_hooks
+from solera.profile import expand_cap
 from solera.store import ExpertStore
 
 
@@ -29,6 +30,18 @@ def _resolve(root, dotted):
     return obj
 
 
+def _visit_order(man):
+    layers = [L["layer"] for L in man["moe_layers"]]
+    loop = man.get("loop_config")
+    if not loop:
+        return layers
+    cs, ce, passes = int(loop["core_start"]), int(loop["core_end"]), int(loop["num_passes"])
+    pre = [l for l in layers if l < cs]
+    core = [l for l in layers if cs <= l < ce]
+    post = [l for l in layers if l >= ce]
+    return pre + core * passes + post
+
+
 class Runtime:
     # decode prefetch off unless _init_prefetch(k > 0) ran (test runtimes skip __init__)
     prefetch_k = 0
@@ -37,17 +50,33 @@ class Runtime:
     prefetch_wait = 0.0
     blocks = {}
     _split = {}
+    _caps = None
+    _visit_order = None
+    _visit_idx = 0
+
+    def cap_for(self, layer):
+        if isinstance(self._caps, dict):
+            return self._caps[layer]
+        return self._caps if self._caps is not None else self.cap
 
     def __init__(self, packed, cap, strategy="exact", path="A", level=2, width=32,
                  memory_gb=None, cache_mb=256, threads=8, preload=False, sweep=True, fast=False,
                  check_every=64, prefetch=0):
         self.root = Path(packed)
         self.man = json.loads((self.root / "manifest.json").read_text())
-        self.cap = int(cap)
+        resolved_cap = expand_cap(cap, [L["layer"] for L in self.man["moe_layers"]])
+        if isinstance(resolved_cap, dict):
+            self._caps = resolved_cap
+            self.cap = max(self._caps.values())
+        else:
+            self._caps = int(resolved_cap)
+            self.cap = int(resolved_cap)
+        self._visit_order = _visit_order(self.man)
+        self._visit_idx = 0
         self.path = path
         self.level = level
         self.adapter = adapters.get(self.man["adapter"]) if level == 2 else None
-        self.policy = Policy(strategy, self.cap, self.man["picks"], self.man["experts"], width)
+        self.policy = Policy(strategy, self._caps, self.man["picks"], self.man["experts"], width)
         self.store = ExpertStore(self.root, threads=threads)
         self.request = 0
         self.pos = 0
@@ -78,6 +107,8 @@ class Runtime:
     # ----- loader -------------------------------------------------------------
     def _build(self):
         config = json.loads((self.root / "config.json").read_text())
+        if config.get("model_type") in ("inkling2", "inkling2_loop") and self.man.get("skipped_bytes", {}).get("vision_tower"):
+            config = dict(config, vision_config=None)
         model_class, args_class = _get_classes(config=config)
         model = model_class(args_class.from_dict(config))
         self.pooled = {}
@@ -87,7 +118,14 @@ class Runtime:
             prefix = meta["prefix"]
             block = _resolve(model, prefix)
             stock = getattr(block, meta["attr"])
-            pooled = PooledSwitchGLU(stock, meta, self.man["bits"], self.man["group_size"], self.cap, self.path)
+            pooled = PooledSwitchGLU(
+                stock, meta,
+                meta.get("bits", self.man["bits"]),
+                meta.get("group_size", self.man["group_size"]),
+                self.cap_for(meta["layer"]),
+                self.path,
+                mode=meta.get("mode", "affine"),
+            )
             setattr(block, meta["attr"], pooled)   # stock [E, ...] tensors dropped unevaluated
             pooled._runtime = self if self.level == 1 else None
             self.pooled[meta["layer"]] = pooled
@@ -119,8 +157,8 @@ class Runtime:
 
     def _preload_all(self):
         """Cap 256 (milestone 1): read every expert into RAM at start, through the store."""
-        if self.cap != self.man["experts"]:
-            raise ValueError("preload is for cap = expert count")
+        if any(self.cap_for(layer) != self.man["experts"] for layer in self.pooled):
+            raise ValueError("preload is for cap = expert count at every layer")
         ids = list(range(self.man["experts"]))
         for layer, pooled in self.pooled.items():
             fetched = self.store.fetch(layer, ids)
@@ -215,6 +253,7 @@ class Runtime:
     def begin_token(self, pos):
         if self._pending:
             raise RuntimeError(f"prefetch for layers {sorted(self._pending)} never landed")
+        self._visit_idx = 0
         now = time.perf_counter()
         if self._tok_start is not None:          # wall time of the previous reply token
             self.timing_wall += now - self._tok_start
@@ -278,10 +317,20 @@ class Runtime:
           ("pool", used_host, weights, tm, t0)       otherwise."""
         rank, gates = self.adapter.scores(router, x)
         wanted = self.adapter.wanted(router, gates)
-        nxt = self.blocks.get(layer + 1) if self.prefetch_k else None
+        next_layer = None
+        if self.pos >= self.prompt_len and x.size == x.shape[-1]:
+            if self._visit_order:
+                v = self._visit_idx
+                self._visit_idx = v + 1
+                cand = self._visit_order[v + 1] if v + 1 < len(self._visit_order) else None
+                if cand is not None and cand > layer:
+                    next_layer = cand
+            else:
+                next_layer = layer + 1
+        nxt = self.blocks.get(next_layer) if (self.prefetch_k and next_layer is not None) else None
         pred = None
-        if nxt is not None and self.pos >= self.prompt_len and x.size == x.shape[-1]:
-            pred = self.adapter.predict(nxt, x).astype(mx.float32)   # layer l+1's router on layer l's input
+        if nxt is not None:
+            pred = self.adapter.predict(nxt, x).astype(mx.float32)   # next layer's router on this layer's input
         started = time.perf_counter()
         if self.fast:
             # stage 0 found a second, hidden sync here: np.asarray on the lazy float32 cast ran
@@ -321,7 +370,7 @@ class Runtime:
             self.prefetch_stats["used"] += len(set(landed) & set(d.wanted))
         if pred is not None:
             p = np.asarray(pred).reshape(-1)
-            self._issue_prefetch(layer + 1, np.argsort(-p, kind="stable")[:self.prefetch_k].tolist())
+            self._issue_prefetch(next_layer, np.argsort(-p, kind="stable")[:self.prefetch_k].tolist())
         t0 = time.perf_counter()
         k = min(len(u) for u in used_rows)
         used = np.asarray([u[:k] for u in used_rows], dtype=np.uint32).reshape(*wanted.shape[:-1], k)
@@ -422,7 +471,8 @@ class Runtime:
         pre = [r for r in led if r[1] == "prefetch"]
         prompt = [r for r in led if r[1] == "prefill"]
         n = max(len(self.missing), 1)
-        k = self.man["picks"] * len(self.man["moe_layers"])
+        visits = len(self._visit_order) if self._visit_order else len(self.man["moe_layers"])
+        k = self.man["picks"] * visits
         return {
             "reply_tokens": len(self.missing),
             "bytes_reply": sum(r[5] for r in reply),

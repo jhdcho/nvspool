@@ -60,14 +60,19 @@ def plan_order(wanted, resident, cap, recent=RECENT):
     return early + late + list(reversed(last))    # most wanted by the tail is processed last
 
 
+def _cap(rt, layer):
+    return rt.cap_for(layer) if hasattr(rt, "cap_for") else rt.cap
+
+
 def _bring_in(rt, layer, group):
     """Make `group` resident under the cap: evict LRU experts outside it, read the missing."""
     L = rt.policy.layer(layer)
     pooled = rt.pooled[layer]
+    cap = _cap(rt, layer)
     protect = set(group)
     missing = [e for e in group if e not in L.resident]
     for e in missing:
-        if len(L.resident) >= rt.cap:
+        if len(L.resident) >= cap:
             victim = next((v for v in L.resident if v not in protect), None)
             if victim is None:
                 raise RuntimeError(f"layer {layer}: sweep group larger than the cap")
@@ -79,8 +84,8 @@ def _bring_in(rt, layer, group):
         pooled.add(rt.store.fetch(layer, missing))
     for e in group:
         L.resident.move_to_end(e)
-    if len(L.resident) > rt.cap:
-        raise RuntimeError(f"layer {layer} holds {len(L.resident)} > cap {rt.cap}")
+    if len(L.resident) > cap:
+        raise RuntimeError(f"layer {layer} holds {len(L.resident)} > cap {cap}")
     L.peak = max(L.peak, len(L.resident))
     if pooled.resident() != set(L.resident):
         raise RuntimeError(f"layer {layer}: pool tensors and policy state disagree after a sweep group")
@@ -100,10 +105,11 @@ def sweep_sum(rt, layer, x, wanted, weights):
     picks); weights: float32 device [T, k], the stock weights of those picks. Brings the union
     in under the cap group by group and returns the weighted expert sum, float32 [T, D]."""
     pooled = rt.pooled[layer]
+    cap = _cap(rt, layer)
     k = wanted.shape[-1]
     w = np.asarray(wanted).reshape(-1, k).astype(np.int64)
     T, D = w.shape[0], x.shape[-1]
-    order = plan_order(w, list(rt.policy.layer(layer).resident), rt.cap)
+    order = plan_order(w, list(rt.policy.layer(layer).resident), cap)
     xf = x.reshape(T, D)
     acc = mx.zeros((T, D), dtype=mx.float32)
     mx.eval(weights, xf, acc)
@@ -113,8 +119,8 @@ def sweep_sum(rt, layer, x, wanted, weights):
     vals, first, count = np.unique(flat[srt], return_index=True, return_counts=True)
     where = {int(e): srt[f:f + c] for e, f, c in zip(vals, first, count)}
     reads = 0
-    for g in range(0, len(order), rt.cap):
-        group = order[g:g + rt.cap]
+    for g in range(0, len(order), cap):
+        group = order[g:g + cap]
         reads += _bring_in(rt, layer, group)
         for e in group:
             pos = where[e]
@@ -123,7 +129,7 @@ def sweep_sum(rt, layer, x, wanted, weights):
             y = pooled._one(xf[n], expert_tensors(pooled, e)).astype(mx.float32)
             acc = acc.at[n].add(y * weights[n, mx.array(j_idx.astype(np.uint32))][:, None])
         mx.eval(acc)      # frees this group's graph before the next group evicts and reads
-    rt.sweep_stats["groups"] += -(-len(order) // rt.cap)
+    rt.sweep_stats["groups"] += -(-len(order) // cap)
     rt.sweep_stats["experts_read"] += reads
     rt.sweep_stats["union"] += len(order)
     return acc
@@ -137,10 +143,11 @@ def sweep_picks(rt, layer, x, wanted):
     if pooled.path != "C":
         raise NotImplementedError("sweep_picks needs path C (slot tensors)")
     b = pooled._bank
+    cap = _cap(rt, layer)
     k = wanted.shape[-1]
     w = np.asarray(wanted).reshape(-1, k).astype(np.int64)
     T, D = w.shape[0], x.shape[-1]
-    order = plan_order(w, list(rt.policy.layer(layer).resident), rt.cap)
+    order = plan_order(w, list(rt.policy.layer(layer).resident), cap)
     xf = x.reshape(T, D)
     flat = w.reshape(-1)
     do_sort = flat.size >= 64                     # as mlx_lm SwitchGLU.__call__
@@ -156,12 +163,17 @@ def sweep_picks(rt, layer, x, wanted):
     reads = 0
 
     def proj(h, name, idx):
+        kwargs = {"rhs_indices": idx, "transpose": True,
+                  "group_size": pooled.group_size, "bits": pooled.bits,
+                  "mode": pooled.mode, "sorted_indices": stock_rhs}
+        gs = b.slots.get(f"{name}.global_scale")
+        if gs is not None:
+            kwargs["global_scale"] = gs
         return mx.gather_qmm(h, b.slots[f"{name}.weight"], b.slots[f"{name}.scales"],
-                             b.slots[f"{name}.biases"], rhs_indices=idx, transpose=True,
-                             group_size=pooled.group_size, bits=pooled.bits, sorted_indices=stock_rhs)
+                             b.slots.get(f"{name}.biases"), **kwargs)
 
-    for g in range(0, len(order), rt.cap):
-        group = order[g:g + rt.cap]
+    for g in range(0, len(order), cap):
+        group = order[g:g + cap]
         reads += _bring_in(rt, layer, group)
         slot_arr = pooled._slot_array()
         pos = np.nonzero(np.isin(flat, group))[0]
@@ -181,10 +193,14 @@ def sweep_picks(rt, layer, x, wanted):
         else:
             xr = xf[mx.array((pos // k).astype(np.uint32))][:, None, None, :]    # [n, 1, 1, D]
             idx = mx.array(sl.astype(np.uint32))[:, None]                        # [n, 1]
-        y = proj(pooled.activation(proj(xr, "up_proj", idx), proj(xr, "gate_proj", idx)), "down_proj", idx)
+        if pooled.fused:
+            gu = proj(xr, "gate_up_proj", idx)
+            y = proj(pooled.activation(gu[..., 0::2], gu[..., 1::2]), "down_proj", idx)
+        else:
+            y = proj(pooled.activation(proj(xr, "up_proj", idx), proj(xr, "gate_proj", idx)), "down_proj", idx)
         Y[mx.array(pos.astype(np.uint32))] = y.reshape(-1, D)[:n]
         mx.eval(Y)        # frees this group's graph before the next group evicts and reads
-    rt.sweep_stats["groups"] += -(-len(order) // rt.cap)
+    rt.sweep_stats["groups"] += -(-len(order) // cap)
     rt.sweep_stats["experts_read"] += reads
     rt.sweep_stats["union"] += len(order)
     return Y.reshape(T, k, D)

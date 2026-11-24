@@ -24,6 +24,14 @@ _DISKIO_READ = 16
 _LIFETIME_MAX_FOOTPRINT = 28
 
 
+def host_ram_gb():
+    """Total physical host RAM in GiB (e.g. 16.0, 24.0, 36.0), or None if unavailable."""
+    try:
+        return (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (2**30)
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def rusage(pid=None):
     info = _RusageV4()
     rc = _libc.proc_pid_rusage(int(pid or os.getpid()), RUSAGE_INFO_V4, ctypes.byref(info))

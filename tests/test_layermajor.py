@@ -219,8 +219,43 @@ def test_deterministic():
     return res
 
 
+def test_macro_chunk_exact_multiple_and_release():
+    """Exact-multiple T % macro_chunk == 0 must prefill all T tokens (never drop the last macro-chunk),
+    and upfront empty_layer(..., release=True) must drop path-C slot tensors before rebuilding them."""
+    rng = np.random.default_rng(11)
+    # 129 tokens -> prefill ids[:-1] has T = 128, an exact multiple of macro_chunk = 64
+    ids = rng.integers(0, 512, 129).tolist()
+    stock = tiny_model()
+    ref_logits, ref_out = _greedy(stock, ids, 10, chunk=32)
+
+    m, rt = _runtime("C")
+    s = LM.LayerMajorSession(rt, chunk=32, eos=[], prefix_entries=0,
+                             prefetch_min=64, deterministic=True, macro_chunk=64)
+    cache, logits, st = s.prefill(ids)
+    assert st["layer_major"]["macro_chunks"] == 2, st["layer_major"]
+    # Verify KV cache saw all 129 tokens (offset == 129 on the full-attention layer)
+    assert any(getattr(c, "offset", None) == 129 for c in cache), [getattr(c, "offset", None) for c in cache]
+    err = rel(logits[0, -1], ref_logits[0, -1])
+    assert int(mx.argmax(logits[0, -1]).item()) == int(mx.argmax(ref_logits[0, -1]).item())
+    assert err < 5e-3, err
+
+    # Warm path-C pools exist after request 1; release=True must free _bank.slots
+    assert all(p._bank.slots is not None for p in rt.pooled.values())
+    LM.empty_layer(rt, 0, release=True)
+    assert rt.pooled[0]._bank.slots is None and not rt.pooled[0].resident()
+
+    # A second multi-macro-chunk request on the same runtime cleanly releases & rebuilds pools
+    out, st2 = s.generate(ids, 10)
+    assert st2["layer_major"]["macro_chunks"] == 2
+    assert out == ref_out, (out, ref_out)
+    assert all(p._bank.slots is not None and p.resident() == set(rt.policy.layer(l).resident)
+               for l, p in rt.pooled.items())
+    return {"macro_chunks": 2, "offset": 129, "rel_err": round(err, 6), "slot_release_ok": True}
+
+
 if __name__ == "__main__":
     out = {"plan": test_plan(), "session": test_session(), "snapshot": test_snapshot(),
-           "eval_every": test_eval_every(), "deterministic": test_deterministic(), "reader": test_reader()}
+           "eval_every": test_eval_every(), "deterministic": test_deterministic(),
+           "macro_chunk": test_macro_chunk_exact_multiple_and_release(), "reader": test_reader()}
     print(json.dumps(out, indent=1))
     print("test_layermajor: all passed")

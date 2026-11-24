@@ -100,6 +100,7 @@ let chatEpoch = 0;
 async function refreshMeta() {
   try {
     const [mRes, sRes] = await Promise.all([fetch("/v1/models"), fetch("/stats")]);
+    const s = sRes.ok ? await sRes.json() : null;
     if (mRes.ok) {
       const m = await mRes.json();
       const cur = modelSel.value;
@@ -109,13 +110,14 @@ async function refreshMeta() {
         opt.value = item.id; opt.textContent = item.id;
         modelSel.appendChild(opt);
       }
-      if (cur && [...modelSel.options].some(o => o.value === cur)) modelSel.value = cur;
+      const want = cur || (s && s.model);
+      if (want && [...modelSel.options].some(o => o.value === want)) modelSel.value = want;
     }
-    if (sRes.ok) {
-      const s = await sRes.json();
+    if (s) {
       const parts = [];
       if (typeof s.phys_footprint_gb === "number") parts.push(s.phys_footprint_gb.toFixed(1) + " GB RAM");
-      if (typeof s.decode_tok_s === "number" && s.decode_tok_s > 0) parts.push(s.decode_tok_s.toFixed(1) + " tok/s");
+      const dec = (s.last_request && typeof s.last_request.decode_tok_s === "number") ? s.last_request.decode_tok_s : s.decode_tok_s;
+      if (typeof dec === "number" && dec > 0) parts.push(dec.toFixed(1) + " tok/s");
       if (s.busy) parts.push("busy");
       statsEl.textContent = parts.length ? parts.join(" · ") : "Ready · 127.0.0.1";
     }

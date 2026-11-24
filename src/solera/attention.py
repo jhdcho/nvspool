@@ -29,12 +29,26 @@ its scores are bounded by chunk^2 anyway, and one-chunk prompts stay bit-identic
 mlx-lm (T3 part 1). Blocking changes rounding only, as above.
 """
 
+import importlib
+
 import mlx.core as mx
 from mlx_lm.models import gemma4_text, glm4_moe_lite, qwen3_next
 
-_STOCK = qwen3_next.scaled_dot_product_attention
-_STOCK_GEMMA = gemma4_text.scaled_dot_product_attention
-_STOCK_GLM_CALL = glm4_moe_lite.Glm4MoeLiteAttention.__call__
+
+def _layers_mod(pkg):
+    """mlx-lm >=0.32 (#2082) moved layer definitions into <model>.layers; fall back to <model>."""
+    try:
+        return importlib.import_module(f"{pkg.__name__}.layers")
+    except ImportError:
+        return pkg
+
+
+_QWEN_MOD = _layers_mod(qwen3_next)
+_GEMMA_MOD = _layers_mod(gemma4_text)
+_GLM_MOD = _layers_mod(glm4_moe_lite)
+_STOCK = getattr(_QWEN_MOD, "scaled_dot_product_attention", None)
+_STOCK_GEMMA = getattr(_GEMMA_MOD, "scaled_dot_product_attention", None)
+_STOCK_GLM_CALL = getattr(getattr(_GLM_MOD, "Glm4MoeLiteAttention", None), "__call__", None)
 STATE = {"budget": None, "calls": 0, "blocked_calls": 0, "blocks": 0}
 BYTES_PER_SCORE = 4          # sizing assumption, above the 1.6-1.8 B measured for the kernel alone
 MIN_ROWS = 16
@@ -124,14 +138,20 @@ def install(budget_mb=256):
     None or 0 restores stock."""
     if budget_mb:
         STATE["budget"] = int(budget_mb * 2**20)
-        qwen3_next.scaled_dot_product_attention = blocked_sdpa
-        gemma4_text.scaled_dot_product_attention = gemma_sdpa
-        glm4_moe_lite.Glm4MoeLiteAttention.__call__ = glm_attention
+        if _STOCK is not None:
+            _QWEN_MOD.scaled_dot_product_attention = blocked_sdpa
+        if _STOCK_GEMMA is not None:
+            _GEMMA_MOD.scaled_dot_product_attention = gemma_sdpa
+        if _STOCK_GLM_CALL is not None:
+            _GLM_MOD.Glm4MoeLiteAttention.__call__ = glm_attention
     else:
         STATE["budget"] = None
-        qwen3_next.scaled_dot_product_attention = _STOCK
-        gemma4_text.scaled_dot_product_attention = _STOCK_GEMMA
-        glm4_moe_lite.Glm4MoeLiteAttention.__call__ = _STOCK_GLM_CALL
+        if _STOCK is not None:
+            _QWEN_MOD.scaled_dot_product_attention = _STOCK
+        if _STOCK_GEMMA is not None:
+            _GEMMA_MOD.scaled_dot_product_attention = _STOCK_GEMMA
+        if _STOCK_GLM_CALL is not None:
+            _GLM_MOD.Glm4MoeLiteAttention.__call__ = _STOCK_GLM_CALL
     return STATE
 
 

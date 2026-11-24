@@ -25,11 +25,20 @@ from mlx_lm.models.cache import LRUPromptCache, make_prompt_cache
 KEY = "runtime"   # one model per process
 
 
+def _flatten_arrays(obj, out):
+    if obj is None:
+        return
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            _flatten_arrays(item, out)
+    else:
+        out.append(obj)
+
+
 def _cache_arrays(cache):
     out = []
     for c in cache:
-        st = c.state if isinstance(c.state, (list, tuple)) else [c.state]
-        out += [a for a in st if a is not None]
+        _flatten_arrays(c.state, out)
     return out
 
 

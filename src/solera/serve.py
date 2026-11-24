@@ -102,7 +102,9 @@ def _tool_calls(engine, texts, tools, streaming):
     if not texts:
         return []
     from mlx_lm.server import ToolCallFormatter
-    parser = engine.tok.tool_parser
+    parser = getattr(engine, "tool_parser", None) or engine.tok.tool_parser   # Inkling: the engine's own
+    if parser is None:
+        return []
 
     def lenient(text, tools):
         # mlx-lm converts each argument by the tool's schema type and raises on values that don't

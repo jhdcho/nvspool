@@ -54,12 +54,20 @@ class Policy:
     def __init__(self, strategy, cap, picks, experts, width=32):
         self.kind, self.r = parse_strategy(strategy, picks)
         self.strategy = strategy
-        self.cap = int(cap)
+        if isinstance(cap, dict):
+            self._caps = {int(k): int(v) for k, v in cap.items()}
+            self.cap = max(self._caps.values())
+        else:
+            self._caps = int(cap)
+            self.cap = int(cap)
         self.picks = int(picks)
         self.experts = int(experts)
         self.width = int(width)
         self.layers = {}
         self.t = -1
+
+    def cap_for(self, layer):
+        return self._caps[layer] if isinstance(self._caps, dict) else self._caps
 
     def set_strategy(self, strategy):
         """Safe between requests: the pool does not depend on the strategy."""
@@ -79,8 +87,9 @@ class Policy:
         """t: reply index; negative while the prompt is stepped."""
         self.t = int(t)
 
-    def _evict_for(self, L, protect, fill_reply):
-        if len(L.resident) < self.cap:
+    def _evict_for(self, L, protect, fill_reply, cap=None):
+        limit = self.cap if cap is None else cap
+        if len(L.resident) < limit:
             return None
         victim = None
         if fill_reply:
@@ -107,18 +116,19 @@ class Policy:
         if self.t < 0 or self.kind == "fill":
             raise RuntimeError("prefetch is for reply tokens under exact or top-r")
         L = self.layer(layer)
+        cap = self.cap_for(layer)
         ids = [int(e) for e in ids]
         protect = set(ids)
         fetch, evict = [], []
         for e in ids:
             if e not in L.resident:
-                evict.append(self._evict_for(L, protect, False))
+                evict.append(self._evict_for(L, protect, False, cap))
                 L.resident[e] = None
                 fetch.append(e)
         for e in ids:
             L.resident.move_to_end(e)
-        if len(L.resident) > self.cap:
-            raise RuntimeError(f"layer {layer} holds {len(L.resident)} > cap {self.cap}")
+        if len(L.resident) > cap:
+            raise RuntimeError(f"layer {layer} holds {len(L.resident)} > cap {cap}")
         L.peak = max(L.peak, len(L.resident))
         return fetch, evict
 
@@ -127,6 +137,7 @@ class Policy:
         picks: the model's own unrestricted top k. Returns a Decision; the
         caller must apply evictions and fetches exactly as listed."""
         L = self.layer(layer)
+        cap = self.cap_for(layer)
         picks = sorted({int(e) for e in picks}, key=lambda e: (-scores[e], e))
         wanted = picks[: self.picks]
         protect = set(wanted)
@@ -136,7 +147,7 @@ class Policy:
         fetch, evict = [], []
 
         def do_fetch(e):
-            evict.append(self._evict_for(L, protect, fill_reply))
+            evict.append(self._evict_for(L, protect, fill_reply, cap))
             L.resident[e] = None
             fetch.append(e)
 
@@ -157,13 +168,13 @@ class Policy:
             for e in wanted:
                 if e in L.resident:
                     continue
-                if len(L.claims) >= self.cap:
+                if len(L.claims) >= cap:
                     break
                 do_fetch(e)
                 L.claims.add(e)
 
-        if len(L.resident) > self.cap:
-            raise RuntimeError(f"layer {layer} holds {len(L.resident)} > cap {self.cap}")
+        if len(L.resident) > cap:
+            raise RuntimeError(f"layer {layer} holds {len(L.resident)} > cap {cap}")
         L.peak = max(L.peak, len(L.resident))
 
         k = min(self.picks, len(L.resident))
