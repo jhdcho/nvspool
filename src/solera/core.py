@@ -157,8 +157,8 @@ class Runtime:
 
     def _preload_all(self):
         """Cap 256 (milestone 1): read every expert into RAM at start, through the store."""
-        if self.cap != self.man["experts"]:
-            raise ValueError("preload is for cap = expert count")
+        if any(self.cap_for(layer) != self.man["experts"] for layer in self.pooled):
+            raise ValueError("preload is for cap = expert count at every layer")
         ids = list(range(self.man["experts"]))
         for layer, pooled in self.pooled.items():
             fetched = self.store.fetch(layer, ids)

@@ -425,10 +425,13 @@ def plan_groups(wanted, cap, size, first=(), keep_warm=True):
 
 # ----- pool bookkeeping ---------------------------------------------------------
 
-def empty_layer(rt, layer):
+def empty_layer(rt, layer, release=False):
     pooled, L = rt.pooled[layer], rt.policy.layer(layer)
-    for e in list(pooled.resident()):
-        pooled.drop(e)
+    if release and hasattr(pooled, "release"):
+        pooled.release()
+    else:
+        for e in list(pooled.resident()):
+            pooled.drop(e)
     L.resident.clear()
     L.claims = set()
 
@@ -490,7 +493,7 @@ def prefill(rt, model, cache, ids, chunk, pos0=0, snap=None, overlap=True, prefe
     visits = fam.visits(tm)
     is_looped = len(visits) != len(tm.layers)
     if macro_chunk and T > macro_chunk:
-        mcuts = list(range(0, T, macro_chunk)) + ([T] if T % macro_chunk else [])
+        mcuts = list(range(0, T, macro_chunk)) + [T]
         mbounds = list(zip(mcuts[:-1], mcuts[1:]))
     else:
         mbounds = [(0, T)]
@@ -527,11 +530,13 @@ def prefill(rt, model, cache, ids, chunk, pos0=0, snap=None, overlap=True, prefe
         if parts is not None:
             last_pos_for_layer[parts[1]._pooled_layer] = pos
 
-    # For looped or multi-macro-chunk prefill, drop stale pools from any previous request upfront
-    # so macro-chunk 0 does not pay previous warm pools + cross-layer residual state simultaneously.
+    # For looped or multi-macro-chunk prefill, drop stale pools and release path-C slot
+    # tensors from any previous request upfront so macro-chunk 0 does not pay previous warm
+    # pools + cross-layer residual state simultaneously.
     if is_looped or len(mbounds) > 1:
         for l in rt.pooled:
-            empty_layer(rt, l)
+            empty_layer(rt, l, release=True)
+        mx.clear_cache()
 
     snaps = [None] * len(visits) if snap else None
     try:

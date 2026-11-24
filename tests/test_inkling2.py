@@ -104,6 +104,33 @@ fast_decode = true
     from solera.webui import BASELINE_HTML
     assert "cur || (s && s.model)" in BASELINE_HTML
 
+def test_preload_guard_and_slot_release():
+    """Preload must reject asymmetric caps where any layer cap < experts; PooledSwitchGLU.release()
+    must drop path-C slot tensors and allow clean re-allocation on the next add()."""
+    from types import SimpleNamespace
+    # 1. Preload guard: max(caps) == experts, but layer 1 < experts -> must raise ValueError
+    fake_rt = core.Runtime.__new__(core.Runtime)
+    fake_rt.man = {"experts": 16}
+    fake_rt._caps = {0: 16, 1: 8}
+    fake_rt.cap = 16
+    fake_rt.pooled = {0: None, 1: None}
+    try:
+        fake_rt._preload_all()
+        raise AssertionError("expected ValueError for asymmetric preload cap")
+    except ValueError:
+        pass
+
+    # 2. Path C slot release & rebuild
+    fake_stock = SimpleNamespace(activation=lambda u, g: u * g, gate_proj={})
+    p = PooledSwitchGLU(fake_stock, {"layer": 0, "experts": 8}, bits=4, group_size=64, cap=4, path="C")
+    p.add({0: {"w": mx.ones((2, 2))}, 1: {"w": mx.zeros((2, 2))}})
+    assert p._bank.slots is not None and p.resident() == {0, 1}
+    p.release()
+    assert p._bank.slots is None and not p.resident() and p._bank.slot_arr is None and p._bank.free == []
+    p.add({2: {"w": mx.ones((2, 2))}})
+    assert p._bank.slots is not None and p.resident() == {2}
+
+
 def test_recursive_cache_arrays():
     class FakeCache:
         def __init__(self, state):
@@ -572,6 +599,26 @@ def test_tiny_inkling2_end_to_end():
             if mx.default_device() == mx.cpu:
                 assert np.array_equal(mc0_cpu[0], mc64_ref[0]) and mc0_cpu[1] == mc64_ref[1]
 
+            # Exact-multiple macro_chunk regression: 129 tokens -> T = 128 == 2 * 64
+            ids_exact = rng.integers(0, 256, 129).tolist()
+            rt_ex = core.Runtime(out_dir, cap=acaps, strategy="exact", path="C", fast=True)
+            s_ex = LM.LayerMajorSession(rt_ex, chunk=16, eos=[], prefix_entries=0,
+                                        overlap=True, prefetch_min=32, deterministic=True, macro_chunk=64)
+            c_ex, _, st_ex = s_ex.prefill(ids_exact)
+            assert st_ex["layer_major"]["macro_chunks"] == 2, st_ex["layer_major"]
+            # Full-attention visit (visit 3) must hold all 129 tokens (not 65!)
+            assert c_ex[3][0].offset == 129, c_ex[3][0].offset
+            rt_ex.store.close()
+
+            # Preload guard rejects asymmetric caps where any layer cap < experts (16)
+            try:
+                rt_bad = core.Runtime(out_dir, cap={0: 16, 1: 16, 2: 16, 3: 16, 4: 8, 5: 8},
+                                      strategy="exact", path="C", preload=True)
+                rt_bad.store.close()
+                raise AssertionError("expected ValueError for asymmetric preload")
+            except ValueError:
+                pass
+
             # Snapshot + prefix reuse across macro-chunks (tests conv[3] snapshot patching!)
             # Use mid-macro-chunk split on CPU (exact arithmetic); aligned macro-chunk on GPU
             # so both runs see identical NVFP4 gather_qmm group boundaries.
@@ -767,7 +814,8 @@ def test_inkling_template_history():
 
 
 if __name__ == "__main__":
-    for fn in (test_expand_cap_and_streaming_markers, test_inkling2_profile, test_recursive_cache_arrays,
+    for fn in (test_expand_cap_and_streaming_markers, test_inkling2_profile,
+               test_preload_guard_and_slot_release, test_recursive_cache_arrays,
                test_asymmetric_policy_caps, test_visit_order, test_inspect_mixed_quant_and_loop,
                test_inkling2_adapter_standalone, test_fused_pooled_affine, test_inkling_tool_calls):
         fn()

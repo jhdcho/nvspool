@@ -68,6 +68,15 @@ class PooledSwitchGLU(nn.Module):
         else:
             del b.experts[e]
 
+    def release(self):
+        """Drop all resident experts and release Path C slot tensors back to MLX."""
+        b = self._bank
+        b.experts.clear()
+        b.slots = None
+        b.slot_of.clear()
+        b.slot_arr = None
+        b.free.clear()
+
     def _slot_array(self):
         b = self._bank
         if b.slot_arr is None:
@@ -81,6 +90,8 @@ class PooledSwitchGLU(nn.Module):
         """Path C, write each fetched expert into a free slot without
         evaluating. The writes join the next evaluated graph; MLX updates the slot tensor in
         place because nothing else holds it (the previous token's graph has been evaluated)."""
+        if not fetched:
+            return
         if self.path != "C":
             return self.add(fetched)
         b = self._bank
@@ -100,6 +111,8 @@ class PooledSwitchGLU(nn.Module):
             raise RuntimeError(f"layer {self.layer}: {len(b.slot_of)} experts > cap {self.cap}")
 
     def add(self, fetched):
+        if not fetched:
+            return
         b = self._bank
         if self.path != "C":
             b.experts.update(fetched)
