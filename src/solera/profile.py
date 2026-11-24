@@ -31,12 +31,44 @@ STRATEGIES = ("exact", "top6", "top4", "top2", "fill71")
 TIER_CAP = {10: 71, 15: 136}      # Qwen3.6-35B-A3B; the default for profiles without `tiers`
 
 
+def _parse_tier_cap(value):
+    """Either a uniform integer cap, or a per-layer table like {default = 44, '6-17' = 72, '20-23' = 28}."""
+    if isinstance(value, dict):
+        return {str(k): int(v) for k, v in value.items()}
+    return int(value)
+
+
+def expand_cap(cap, moe_layers):
+    """Expand a scalar cap or per-layer range table into either an int or {layer_idx: cap}."""
+    if not isinstance(cap, dict):
+        return int(cap)
+    if all(isinstance(k, int) or (isinstance(k, str) and k.isdigit()) for k in cap):
+        return {int(k): int(v) for k, v in cap.items()}
+    if "default" not in cap:
+        raise ValueError(f"per-layer cap table requires 'default': {cap}")
+    default = int(cap["default"])
+    out = {int(l): default for l in moe_layers}
+    for k, v in cap.items():
+        if k == "default":
+            continue
+        if "-" in str(k):
+            lo, hi = (int(x) for x in str(k).split("-", 1))
+            for l in moe_layers:
+                if lo <= int(l) <= hi:
+                    out[int(l)] = int(v)
+        else:
+            li = int(k)
+            if li in out:
+                out[li] = int(v)
+    return out
+
+
 @dataclass
 class Profile:
     name: str
     packed: str
     strategy: str = "top4"
-    cap: int = 71
+    cap: int | dict = 71
     path: str = "C"                # slot tensors + gather_qmm; with fast_decode the fastest decode (2026-11-17)
     prefix_cache_gb: float = 1.0
     prefix_entries: int = 6
@@ -46,6 +78,7 @@ class Profile:
     attn_budget_mb: int = 256
     fast_decode: bool = True       # path C only: one copy per expert, lazy slot writes, one sync per layer
     prefill: str = "layer_major"   # layer_major | chunk_major
+    prefill_macro_chunk: int = 0   # layer-major outer macro-chunk in tokens (0 = whole prompt)
     prefill_overlap: bool = True   # layer-major: read the next expert group while computing this one
     prefetch_min: int = 4096       # layer-major: blind read of each next layer's first group from this length
     prefill_deterministic: bool = True   # layer-major: fixed-order expert sums, bit-identical run to run (src/solera/probe_det.py)
@@ -71,15 +104,33 @@ def split_name(model):
     return name, (tag or None)
 
 
-def resolve(model, cap=None, path=None, strategy=None, profiles=PROFILES, ram_gb=None):
+def _default_ram_for_host(host_ram_tiers, fallback_ram, host_gb=None):
+    """Pick the default RAM tier from a {min_host_gb: tier_gb} table (e.g. {16: 8, 24: 10})."""
+    if not host_ram_tiers:
+        return int(fallback_ram)
+    if host_gb is None:
+        from solera.sysmem import host_ram_gb
+        host_gb = host_ram_gb()
+    if host_gb is None:
+        return int(fallback_ram)
+    ordered = sorted((int(k), int(v)) for k, v in host_ram_tiers.items())
+    chosen = ordered[0][1]
+    for min_host, tier_gb in ordered:
+        if host_gb >= min_host - 0.5:
+            chosen = tier_gb
+    return chosen
+
+
+def resolve(model, cap=None, path=None, strategy=None, profiles=PROFILES, ram_gb=None, host_gb=None):
     """cap (CLI --cap) beats ram_gb (CLI --ram-gb), which beats the profile's cap, then its
-    ram_gb; the tier table is the profile's `tiers` or TIER_CAP."""
+    host-RAM tier (if configured) or ram_gb; the tier table is the profile's `tiers` or TIER_CAP."""
     name, tag = split_name(model)
     table = tomllib.loads(Path(profiles).read_text())
     if name not in table:
         raise SystemExit(f"no profile {name!r} in {profiles}; have {', '.join(table)}")
     t = dict(table[name])
-    tiers = {int(k): int(v) for k, v in t.pop("tiers", TIER_CAP).items()}
+    tiers = {int(k): _parse_tier_cap(v) for k, v in t.pop("tiers", TIER_CAP).items()}
+    host_ram_tiers = {int(k): int(v) for k, v in t.pop("host_ram_tiers", {}).items()}
     strategies = tuple(t.pop("strategies", ("exact", "top6", "top4", "fill71")))
     bad = [x for x in strategies if x not in STRATEGIES]
     if bad:
@@ -88,13 +139,15 @@ def resolve(model, cap=None, path=None, strategy=None, profiles=PROFILES, ram_gb
     ram = None
     if cap is None:
         if ram_gb is None and prof_cap is not None:
-            cap = prof_cap
+            cap = _parse_tier_cap(prof_cap)
         else:
-            ram = int(ram_gb if ram_gb is not None else prof_ram)
+            ram = int(ram_gb if ram_gb is not None else _default_ram_for_host(host_ram_tiers, prof_ram, host_gb))
             if ram not in tiers:
                 raise SystemExit(f"{name}: no {ram} GB tier (have {', '.join(f'{k} GB' for k in sorted(tiers))}); "
                                  "set --cap directly")
             cap = tiers[ram]
+    else:
+        cap = _parse_tier_cap(cap)
     s = strategy or tag or t.pop("strategy", "top4")
     t.pop("strategy", None)
     if s not in strategies:
@@ -106,5 +159,5 @@ def resolve(model, cap=None, path=None, strategy=None, profiles=PROFILES, ram_gb
         known["packed"] = model_dir(known["packed"])
     if "model_types" in known:
         known["model_types"] = tuple(known["model_types"])
-    return Profile(name=name, strategy=s, cap=int(cap), path=p, extra=t, ram_gb=ram, tiers=tiers,
+    return Profile(name=name, strategy=s, cap=cap, path=p, extra=t, ram_gb=ram, tiers=tiers,
                    strategies=strategies, **known)

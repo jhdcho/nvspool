@@ -34,16 +34,22 @@ class _Bank:
 
 
 class PooledSwitchGLU(nn.Module):
-    def __init__(self, stock, layer_meta, bits, group_size, cap, path="A"):
+    def __init__(self, stock, layer_meta, bits, group_size, cap, path="A", mode="affine"):
         super().__init__()
-        self.activation = stock.activation
-        self.has_bias = "bias" in stock.gate_proj
+        self.fused = hasattr(stock, "gate_up_proj")
+        if self.fused:
+            self.activation = stock.act_fn
+            self.has_bias = "bias" in stock.gate_up_proj
+        else:
+            self.activation = stock.activation
+            self.has_bias = "bias" in stock.gate_proj
         if self.has_bias:
             raise NotImplementedError("expert bias: packed store carries it, compute path not written yet")
         self.layer = layer_meta["layer"]
         object.__setattr__(self, "meta", layer_meta)  # plain attribute, not a child module/parameter
-        self.bits = bits
-        self.group_size = group_size
+        self.bits = layer_meta.get("bits", bits)
+        self.group_size = layer_meta.get("group_size", group_size)
+        self.mode = layer_meta.get("mode", mode)
         self.cap = cap
         self.path = path
         self._bank = _Bank()
@@ -62,6 +68,15 @@ class PooledSwitchGLU(nn.Module):
         else:
             del b.experts[e]
 
+    def release(self):
+        """Drop all resident experts and release Path C slot tensors back to MLX."""
+        b = self._bank
+        b.experts.clear()
+        b.slots = None
+        b.slot_of.clear()
+        b.slot_arr = None
+        b.free.clear()
+
     def _slot_array(self):
         b = self._bank
         if b.slot_arr is None:
@@ -75,6 +90,8 @@ class PooledSwitchGLU(nn.Module):
         """Path C, write each fetched expert into a free slot without
         evaluating. The writes join the next evaluated graph; MLX updates the slot tensor in
         place because nothing else holds it (the previous token's graph has been evaluated)."""
+        if not fetched:
+            return
         if self.path != "C":
             return self.add(fetched)
         b = self._bank
@@ -94,6 +111,8 @@ class PooledSwitchGLU(nn.Module):
             raise RuntimeError(f"layer {self.layer}: {len(b.slot_of)} experts > cap {self.cap}")
 
     def add(self, fetched):
+        if not fetched:
+            return
         b = self._bank
         if self.path != "C":
             b.experts.update(fetched)
@@ -128,24 +147,48 @@ class PooledSwitchGLU(nn.Module):
             mx.eval([t for d in b.experts.values() for t in d.values()])
 
     # ----- compute ------------------------------------------------------------
-    def _qmm(self, x, w, s, bi):
-        return mx.quantized_matmul(x, w, s, bi, transpose=True, group_size=self.group_size, bits=self.bits)
+    def _qmm(self, x, w, s, bi, gs=None):
+        if gs is not None:
+            idx = mx.zeros((x.shape[0], 1), dtype=mx.uint32)
+            return mx.gather_qmm(
+                x[:, None, None, :], w[None], s[None], bi[None] if bi is not None else None,
+                rhs_indices=idx, transpose=True, group_size=self.group_size, bits=self.bits,
+                mode=self.mode, global_scale=gs[None],
+            ).reshape(x.shape[0], -1)
+        return mx.quantized_matmul(
+            x, w, s, bi, transpose=True, group_size=self.group_size, bits=self.bits, mode=self.mode
+        )
 
     def _one(self, x, t):
-        up = self._qmm(x, t["up_proj.weight"], t["up_proj.scales"], t["up_proj.biases"])
-        gate = self._qmm(x, t["gate_proj.weight"], t["gate_proj.scales"], t["gate_proj.biases"])
+        if self.fused:
+            gu = self._qmm(x, t["gate_up_proj.weight"], t["gate_up_proj.scales"],
+                           t.get("gate_up_proj.biases"), t.get("gate_up_proj.global_scale"))
+            h = self.activation(gu[..., 0::2], gu[..., 1::2])
+            return self._qmm(h, t["down_proj.weight"], t["down_proj.scales"],
+                             t.get("down_proj.biases"), t.get("down_proj.global_scale"))
+        up = self._qmm(x, t["up_proj.weight"], t["up_proj.scales"],
+                       t.get("up_proj.biases"), t.get("up_proj.global_scale"))
+        gate = self._qmm(x, t["gate_proj.weight"], t["gate_proj.scales"],
+                         t.get("gate_proj.biases"), t.get("gate_proj.global_scale"))
         return self._qmm(self.activation(up, gate), t["down_proj.weight"], t["down_proj.scales"],
-                         t["down_proj.biases"])
+                         t.get("down_proj.biases"), t.get("down_proj.global_scale"))
 
     def _gather(self, x, stacked, idx):
-        """Same as SwitchGLU.__call__ on stacked tensors with device indices idx [..., k]."""
+        """Same as SwitchGLU.__call__ (or fused Experts.__call__) on stacked tensors with device indices idx [..., k]."""
         x = mx.expand_dims(x, (-2, -3))
 
         def proj(h, name):
+            kwargs = {"rhs_indices": idx, "transpose": True,
+                      "group_size": self.group_size, "bits": self.bits, "mode": self.mode}
+            gs = stacked.get(f"{name}.global_scale")
+            if gs is not None:
+                kwargs["global_scale"] = gs
             return mx.gather_qmm(h, stacked[f"{name}.weight"], stacked[f"{name}.scales"],
-                                 stacked[f"{name}.biases"], rhs_indices=idx, transpose=True,
-                                 group_size=self.group_size, bits=self.bits)
+                                 stacked.get(f"{name}.biases"), **kwargs)
 
+        if self.fused:
+            gu = proj(x, "gate_up_proj")
+            return proj(self.activation(gu[..., 0::2], gu[..., 1::2]), "down_proj").squeeze(-2)
         up = proj(x, "up_proj")
         gate = proj(x, "gate_proj")
         return proj(self.activation(up, gate), "down_proj").squeeze(-2)

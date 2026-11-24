@@ -76,7 +76,11 @@ def tiny_gemma(seed=0):
                             "sliding_attention": {"rope_theta": 1e4, "rope_type": "default"}}})
     mx.random.seed(seed)
     m = G.Model(args)
-    for _, r in [(n, x) for n, x in m.named_modules() if isinstance(x, G.Router)]:
+    try:
+        from mlx_lm.models.gemma4_text.layers import Router as GemmaRouter
+    except ImportError:
+        GemmaRouter = G.Router
+    for _, r in [(n, x) for n, x in m.named_modules() if isinstance(x, GemmaRouter)]:
         r.scale = mx.random.normal(r.scale.shape) * 0.5 + 1.0
         r.per_expert_scale = mx.random.uniform(0.5, 1.5, r.per_expert_scale.shape)
         r.proj.weight = mx.random.normal(r.proj.weight.shape) * 0.5
@@ -98,8 +102,12 @@ def tiny_glm(seed=0):
         "tie_word_embeddings": False, "attention_bias": False})
     mx.random.seed(seed)
     m = Z.Model(args)
+    try:
+        from mlx_lm.models.glm4_moe_lite.layers import Glm4MoeLiteMoE as GlmMoE
+    except ImportError:
+        GlmMoE = Z.Glm4MoeLiteMoE
     for n, x in m.named_modules():
-        if isinstance(x, Z.Glm4MoeLiteMoE):
+        if isinstance(x, GlmMoE):
             x.gate.weight = mx.random.normal(x.gate.weight.shape) * 0.3
             x.gate.e_score_correction_bias = mx.random.normal(x.gate.e_score_correction_bias.shape) * 0.05
     TINY_CFG["glm"] = cfg

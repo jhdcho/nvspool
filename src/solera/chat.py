@@ -18,6 +18,7 @@ reuses all but the last reply and the new message.
 
 import argparse
 import json
+import re
 import sys
 import time
 
@@ -98,7 +99,59 @@ def split_tool_blocks(text, start, end, final=False):
 # thought block itself on normal turns but not after a tool result, so the model writes
 # `<|channel>thought\n<channel|>` into the reply. Hidden from the reply text like tool blocks
 # (raw_text keeps them; the template strips them from history).
-HIDDEN_BLOCKS = (("<|channel>", "<channel|>"),)
+HIDDEN_BLOCKS = (("<|channel>", "<channel|>"), ("<|content_thinking|>", "<|end_message|>"))
+STRIP_MARKERS = ("<|message_model|>", "<|content_text|>", "<|end_message|>")
+
+
+def strip_markers(text, markers, final=False):
+    """Remove special framing markers from streamed text, holding back any trailing partial marker."""
+    if not markers:
+        return text
+    for m in markers:
+        text = text.replace(m, "")
+    if not final:
+        hold = max((n for m in markers for n in range(min(len(m) - 1, len(text)), 0, -1)
+                    if m.startswith(text[-n:])), default=0)
+        if hold:
+            text = text[:-hold]
+    return text
+
+
+# Inkling 2 writes each part of a reply as its own message, <|message_model|>[name]<|content_KIND|>
+# body<|end_message|>, and a tool call as
+#     <|message_model|>NAME<|content_invoke_tool_json|>{"name":NAME,"args":{...}}<|end_message|>
+# (its chat template renders history the same way). mlx-lm has no parser for this, so the
+# engine brings its own: the block between the marker and <|end_message|> is the tool call, and
+# the NAME header in front of it is dropped from the reply text.
+INKLING_TOOL = ("<|content_invoke_tool_json|>", "<|end_message|>")
+_INKLING_HEAD = "<|message_model|>"
+_INKLING_TOOL_HEADER = re.compile(r"<\|message_model\|>[^<]*(?=<\|content_invoke_tool_json\|>)")
+_CONTENT_MARKER = re.compile(r"[^<]*<\|content_[a-z_]+\|>")
+
+
+def inkling_tool_parser(text, tools=None):
+    """{"name": ..., "args": {...}} -> mlx-lm's parsed form {"name", "arguments"}."""
+    d = json.loads(text)
+    if not isinstance(d, dict) or not isinstance(d.get("name"), str):
+        raise ValueError(f"tool call is not {{name, args}}: {text[:80]!r}")
+    args = d.get("args", d.get("arguments", {}))
+    if isinstance(args, str):
+        args = json.loads(args) if args.strip() else {}
+    if not isinstance(args, dict):
+        raise ValueError(f"tool call args are not an object: {text[:80]!r}")
+    return {"name": d["name"], "arguments": args}
+
+
+def drop_tool_headers(text, final=False):
+    """Remove the `<|message_model|>NAME` header in front of each Inkling tool call. While
+    streaming, a trailing header whose content marker has not arrived yet is held back, so a
+    tool's name never shows up in the reply text before we know it is a tool call."""
+    text = _INKLING_TOOL_HEADER.sub("", text)
+    if not final:
+        j = text.rfind(_INKLING_HEAD)
+        if j >= 0 and not _CONTENT_MARKER.match(text, j + len(_INKLING_HEAD)):
+            text = text[:j]
+    return text
 
 
 class Engine:
@@ -108,26 +161,39 @@ class Engine:
         self.rt, self.p, self.tok = rt, profile, rt.tokenizer
         # Every product (run, serve, the web page) builds an Engine, so the prefill attention
         # bound is set here once, from the profile (attn_budget_mb; 0 = stock).
-        from solera import attention
-        attention.install(profile.attn_budget_mb)
+        if profile.attn_budget_mb:
+            from solera import attention
+            attention.install(profile.attn_budget_mb)
         kw = dict(chunk=profile.chunk, prefix_entries=profile.prefix_entries,
                   prefix_bytes=int(profile.prefix_cache_gb * 2**30))
         if profile.prefill == "layer_major":
             from solera.layermajor import LayerMajorSession
             self.session = LayerMajorSession(rt, overlap=profile.prefill_overlap,
                                              prefetch_min=profile.prefetch_min,
-                                             deterministic=profile.prefill_deterministic, **kw)
+                                             deterministic=profile.prefill_deterministic,
+                                             macro_chunk=profile.prefill_macro_chunk, **kw)
         elif profile.prefill == "chunk_major":
             self.session = Session(rt, **kw)
         else:
             raise ValueError(f"prefill must be layer_major or chunk_major, not {profile.prefill!r}")
         self.strategy = profile.strategy
         rt.policy.set_strategy(self.strategy)
-        vocab = self.tok.get_vocab()
-        self.hidden = [(a, b) for a, b in HIDDEN_BLOCKS if a in vocab and b in vocab]
+        self._text_setup()
         self.last = None
         self.requests = 0
         self.started = time.time()
+
+    def _text_setup(self):
+        """Reply-text handling from the tokenizer: hidden blocks, markers, tool-call format."""
+        vocab = self.tok.get_vocab()
+        self.hidden = [(a, b) for a, b in HIDDEN_BLOCKS if a in vocab and b in vocab]
+        self.strip_markers = [m for m in STRIP_MARKERS if m in vocab]
+        self.tool_start = getattr(self.tok, "tool_call_start", None)
+        self.tool_end = getattr(self.tok, "tool_call_end", None)
+        self.tool_parser = getattr(self.tok, "tool_parser", None)
+        self.inkling_tools = INKLING_TOOL[0] in vocab and _INKLING_HEAD in vocab
+        if self.inkling_tools:
+            (self.tool_start, self.tool_end), self.tool_parser = INKLING_TOOL, inkling_tool_parser
 
     def set_strategy(self, s):
         if s not in self.p.strategies:
@@ -145,6 +211,9 @@ class Engine:
     def render(self, messages, tools=None):
         msgs = normalize_messages(messages)
         kw = {"tools": tools} if tools else {}
+        tmpl = getattr(self.tok, "chat_template", "") or ""
+        if not self.p.thinking and "reasoning_effort" in tmpl:
+            kw["reasoning_effort"] = "none"
         full = list(self.tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True,
                                                  enable_thinking=self.p.thinking, **kw))
         try:
@@ -170,7 +239,7 @@ class Engine:
             sampler = make_sampler(temp=float(temperature), top_p=float(top_p or 1.0))
         detok = self.tok.detokenizer
         detok.reset()
-        start, end = self.tok.tool_call_start, self.tok.tool_call_end
+        start, end = self.tool_start, self.tool_end
         state = {"sent": "", "hit_stop": False}
 
         def text_now(final=False):
@@ -187,12 +256,15 @@ class Engine:
                 hold = max((n for s in stops for n in range(min(len(s) - 1, len(t)), 0, -1)
                             if s.startswith(t[-n:])), default=0)
                 shown = t[:len(t) - hold]
+            if self.inkling_tools:
+                shown = drop_tool_headers(shown, final=fin)
             vis, calls, open_ = split_tool_blocks(shown, start, end, final=fin) if start else (shown, [], False)
             for hs, he in self.hidden:
                 kept, _, unfinished = split_tool_blocks(vis, hs, he)
                 # a reasoning block cut off by the token limit or a stop stays hidden (unlike an
                 # unfinished tool call, which is given back as text)
                 vis = kept if (unfinished or not fin) else split_tool_blocks(vis, hs, he, final=True)[0]
+            vis = strip_markers(vis, self.strip_markers, final=fin)
             return vis, calls, open_, t
 
         def on_token(out):

@@ -164,7 +164,8 @@ def pack(checkpoint, out, log=print):
                 written += os.pwrite(dst, mv[written:], file_off + written)
             h_exp.update(mv)
             layers_meta.append({"layer": L.index, "prefix": L.prefix, "attr": L.attr, "offset": file_off,
-                                "stride": stride, "record_bytes": L.record_bytes, "parts": parts})
+                                "stride": stride, "record_bytes": L.record_bytes,
+                                "bits": L.bits, "group_size": L.group_size, "mode": L.mode, "parts": parts})
             file_off += len(block)
             log(f"layer {L.index:2d}: {len(block) / 2**20:.0f} MiB at {file_off / 2**30:.2f} GiB, "
                 f"{time.time() - started:.0f}s")
@@ -194,6 +195,8 @@ def pack(checkpoint, out, log=print):
         "source_total_bytes": spec.total_bytes,
         "moe_layers": layers_meta,
     }
+    if spec.loop_config is not None:
+        manifest["loop_config"] = spec.loop_config
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
     log(f"packed in {time.time() - started:.0f}s")
     return manifest
@@ -256,7 +259,8 @@ def index(checkpoint, out, log=print, side=False):
                           "offset": within, "nbytes": per, "file": sl.file, "src_start": sl.data_start})
             within += per
         layers_meta.append({"layer": L.index, "prefix": L.prefix, "attr": L.attr, "offset": None,
-                            "stride": L.record_stride, "record_bytes": L.record_bytes, "parts": parts})
+                            "stride": L.record_stride, "record_bytes": L.record_bytes,
+                            "bits": L.bits, "group_size": L.group_size, "mode": L.mode, "parts": parts})
     side_bytes = _write_side(src, layers_meta, spec.experts, out, log) if side else None
     for name in COPY_FILES:
         if (src / name).exists():
@@ -274,6 +278,8 @@ def index(checkpoint, out, log=print, side=False):
         "routed_bytes": spec.routed_bytes, "skipped_bytes": spec.skipped_bytes,
         "source_total_bytes": spec.total_bytes, "moe_layers": layers_meta,
     }
+    if spec.loop_config is not None:
+        manifest["loop_config"] = spec.loop_config
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
     log(f"indexed in {time.time() - started:.0f}s (no experts.bin; experts stream from {src})")
     return manifest

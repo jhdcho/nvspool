@@ -8,8 +8,14 @@
 import numpy as np
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.models.qwen3_next import Qwen3NextSparseMoeBlock
-from mlx_lm.models.switch_layers import SwitchGLU
+try:
+    from mlx_lm.models.qwen3_next.layers import Qwen3NextSparseMoeBlock
+except ImportError:
+    from mlx_lm.models.qwen3_next import Qwen3NextSparseMoeBlock
+try:
+    from mlx_lm.layers.moe import SwitchGLU
+except ImportError:
+    from mlx_lm.models.switch_layers import SwitchGLU
 
 from solera.adapters import QwenSoftmax
 from solera.pooled import PooledSwitchGLU

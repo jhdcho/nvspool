@@ -15,14 +15,15 @@ from pathlib import Path
 DTYPE_BYTES = {"U32": 4, "U8": 1, "I8": 1, "BF16": 2, "F16": 2, "F32": 4, "I32": 4, "U16": 2, "I64": 8}
 PAGE = 16384
 SKIP_FILES = ("mtp.safetensors",)  # multi-token-prediction head: off in this runtime
-SKIP_PREFIXES = ("vision_tower.", "model.visual.", "embed_vision.", "multi_modal_projector.",
-                 "audio_tower.", "embed_audio.")  # text only; mlx-lm's sanitize drops these too
+SKIP_PREFIXES = ("vision_tower.", "model.visual.", "model.vision_tower.", "embed_vision.",
+                 "multi_modal_projector.", "audio_tower.", "embed_audio.")  # text only; mlx-lm's sanitize drops these too
 EXPERT_ATTRS = ("switch_mlp", "experts", "switch_glu")
-SUFFIX_ORDER = ("weight", "scales", "biases", "bias")
+SUFFIX_ORDER = ("weight", "global_scale", "scales", "biases", "bias")
 
 # family -> router adapter that knows it (Level 2). Families absent here get Level 1 (exact only).
 ADAPTERS = {"qwen3_5_moe": "qwen_softmax", "qwen3_moe": "qwen_softmax", "qwen3_next": "qwen_softmax",
-            "glm4_moe_lite": "glm_sigmoid", "gemma4": "gemma4_router", "gemma4_text": "gemma4_router"}
+            "glm4_moe_lite": "glm_sigmoid", "gemma4": "gemma4_router", "gemma4_text": "gemma4_router",
+            "inkling2": "inkling2_sigmoid", "inkling2_loop": "inkling2_sigmoid"}
 
 
 def read_header(path):
@@ -58,6 +59,9 @@ class LayerSpec:
     prefix: str                     # e.g. language_model.model.layers.3.mlp
     attr: str                       # e.g. switch_mlp
     slices: list = field(default_factory=list)  # Slice, fixed record order
+    bits: int = 0
+    group_size: int = 0
+    mode: str = "affine"
 
     @property
     def record_bytes(self):
@@ -85,6 +89,7 @@ class Spec:
     skipped_bytes: dict
     total_bytes: int
     core_keys: list
+    loop_config: dict = None
 
     def to_json(self):
         d = asdict(self)
@@ -93,6 +98,27 @@ class Spec:
 
 def _text_config(config):
     return config.get("text_config", config)
+
+
+def _layer_quant(spec, quant, default_bits, default_group):
+    by_part = {s.part: s for s in spec.slices}
+    for proj in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
+        w = by_part.get(f"{proj}.weight")
+        sc = by_part.get(f"{proj}.scales")
+        if w is None or sc is None:
+            continue
+        if sc.dtype == "U8":
+            if w.shape[-1] == 2 * sc.shape[-1]:
+                return 4, 16, "nvfp4"
+            if w.shape[-1] == 4 * sc.shape[-1]:
+                return 4, 32, "mxfp4"
+            if w.shape[-1] == 8 * sc.shape[-1]:
+                return 8, 32, "mxfp8"
+            raise ValueError(f"layer {spec.index}: unsupported U8-scale quantization {w.shape} / {sc.shape}")
+        key = f"{spec.prefix}.{spec.attr}.{proj}"
+        q = quant.get(key) if isinstance(quant.get(key), dict) else quant
+        return int(q.get("bits", default_bits)), int(q.get("group_size", default_group)), str(q.get("mode", "affine"))
+    return 16, 0, "none"
 
 
 def inspect(checkpoint):
@@ -141,9 +167,12 @@ def inspect(checkpoint):
                 core_bytes += nbytes
 
     moe = [by_layer[i] for i in sorted(by_layer)]
+    default_bits = int(quant.get("bits", 16))
+    default_group = int(quant.get("group_size", 0))
     for spec in moe:
-        # Fixed order inside a record: all weights first, then scales, biases, bias; projections by name.
+        # Fixed order inside a record: weights, global_scale (4B aligned), scales, biases, bias; projections by name.
         spec.slices.sort(key=lambda s: (SUFFIX_ORDER.index(s.part.split(".")[1]), s.part))
+        spec.bits, spec.group_size, spec.mode = _layer_quant(spec, quant, default_bits, default_group)
     dense_first = int(tc.get("first_k_dense_replace") or 0)    # GLM / DeepSeek: the first k layers are dense
     if (len(moe) != layers - dense_first and tc.get("decoder_sparse_step", 1) == 1
             and not tc.get("mlp_only_layers")):
@@ -152,9 +181,10 @@ def inspect(checkpoint):
         checkpoint=str(root), model_type=config.get("model_type"),
         adapter=ADAPTERS.get(config.get("model_type"), "none (Level 1: exact only)"),
         layers=layers, experts=experts, picks=picks, hidden=hidden,
-        bits=int(quant.get("bits", 16)), group_size=int(quant.get("group_size", 0)),
+        bits=default_bits, group_size=default_group,
         moe_layers=moe, core_bytes=core_bytes, routed_bytes=routed_bytes,
         skipped_bytes=skipped, total_bytes=total, core_keys=core_keys,
+        loop_config=tc.get("loop_config"),
     )
 
 
@@ -191,8 +221,11 @@ def fit_report(spec, context_tokens=32768, kv_bytes_per_token=20480, overhead=1.
 def print_report(spec):
     print(f"checkpoint  {spec.checkpoint}")
     print(f"family      {spec.model_type}  adapter: {spec.adapter}")
-    print(f"shape       {spec.layers} layers, {len(spec.moe_layers)} MoE, {spec.experts} experts, "
-          f"{spec.picks} picks, hidden {spec.hidden}, {spec.bits}-bit g{spec.group_size}")
+    modes = sorted({f"{L.mode}({L.bits}b-g{L.group_size})" for L in spec.moe_layers})
+    qdesc = modes[0] if len(modes) == 1 else "mixed " + "/".join(modes)
+    loop = f", loop {spec.loop_config['core_start']}-{spec.loop_config['core_end']}x{spec.loop_config['num_passes']}" if spec.loop_config else ""
+    print(f"shape       {spec.layers} layers, {len(spec.moe_layers)} MoE{loop}, {spec.experts} experts, "
+          f"{spec.picks} picks, hidden {spec.hidden}, {qdesc}")
     l0 = spec.moe_layers[0]
     print(f"module      {l0.prefix}.{l0.attr}")
     print(f"record      {l0.record_bytes:,} bytes ({l0.record_bytes / PAGE:.2f} pages), stride {l0.record_stride:,}")
