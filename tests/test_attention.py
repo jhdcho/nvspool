@@ -13,7 +13,10 @@
 
 import mlx.core as mx
 from mlx_lm.models import qwen3_next
-from mlx_lm.models.base import create_attention_mask
+try:
+    from mlx_lm.layers.attention import create_attention_mask
+except ImportError:
+    from mlx_lm.models.base import create_attention_mask
 from mlx_lm.models.cache import KVCache
 
 from solera import attention as A
@@ -33,7 +36,7 @@ def _fn(Lq, Lk, budget_mb, mask="causal"):
         mx.clear_cache()
         mx.reset_peak_memory()
         base = mx.get_active_memory()
-        o = qwen3_next.scaled_dot_product_attention(q, k, v, cache=None, scale=D ** -0.5, mask=mask)
+        o = A._QWEN_MOD.scaled_dot_product_attention(q, k, v, cache=None, scale=D ** -0.5, mask=mask)
         mx.eval(o)
         out[name] = (o, mx.get_peak_memory() - base)
     A.install(None)
@@ -66,7 +69,7 @@ def _layer():
         rope_theta=10000.0, partial_rotary_factor=0.25, max_position_embeddings=65536, head_dim=D,
         norm_topk_prob=True, full_attention_interval=1)
     mx.random.seed(1)
-    layer = qwen3_next.Qwen3NextAttention(args)       # float32: differences are the blocking's alone
+    layer = A._QWEN_MOD.Qwen3NextAttention(args)       # float32: differences are the blocking's alone
     mx.eval(layer.parameters())
     return layer
 

@@ -53,7 +53,11 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import numpy as np
 
 import mlx.core as mx
-from mlx_lm.models.base import create_attention_mask, create_ssm_mask
+try:
+    from mlx_lm.layers.attention import create_attention_mask
+    from mlx_lm.layers.recurrent import create_ssm_mask
+except ImportError:
+    from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 from mlx_lm.models.cache import make_prompt_cache
 
 from solera.session import KEY, Session, _cache_arrays

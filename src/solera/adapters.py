@@ -68,7 +68,10 @@ class GlmSigmoid:
             raise NotImplementedError("glm_sigmoid: grouped selection (n_group > 1) not written")
 
     def _stock(self, g, raw):
-        from mlx_lm.models.glm4_moe_lite import group_expert_select
+        try:
+            from mlx_lm.models.glm4_moe_lite.layers import group_expert_select
+        except ImportError:
+            from mlx_lm.models.glm4_moe_lite import group_expert_select
         return group_expert_select(raw, g.e_score_correction_bias, g.top_k, g.n_group, g.topk_group,
                                    g.routed_scaling_factor, g.norm_topk_prob)
 
