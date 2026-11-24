@@ -27,15 +27,22 @@ Get Level 1 working and verified before starting Level 2.
 Check these against the mlx-lm model file (`mlx_lm/models/<model_type>.py`) before writing
 any code:
 
-- **The experts are an mlx-lm `SwitchGLU`** (gate, up and down projections, stacked over
-  experts, with `gather_mm` / `gather_qmm`). The pooled replacement (`src/solera/pooled.py`)
-  subclasses it.
+- **The experts are an mlx-lm `SwitchGLU`** (separate `gate_proj`, `up_proj`, `down_proj`) **or a
+  fused interleaved `gate_up_proj` + `down_proj` container** (as in Inkling 2 `Experts`, where
+  `gate = out[..., 0::2]` and `up = out[..., 1::2]`). `PooledSwitchGLU` (`src/solera/pooled.py`)
+  handles both.
   - A different expert container needs a new pooled class. That is a bigger job: start a
     discussion first.
 - **The routed tensors have the expert axis first:** shape `[experts, ...]`, under a key like
-  `...layers.N.<block>.<attr>.<proj>.<weight|scales|biases>`.
-- **Quantization is uniform across experts:** the same bits and group size for every expert
-  in a layer. Every expert's record must then be the same size.
+  `...layers.N.<block>.<attr>.<proj>.<weight|scales|biases|global_scale>`.
+- **Quantization is uniform within each layer:** the same bits, group size, and mode (`affine`,
+  `nvfp4`, `mxfp4`, `mxfp8`) for every expert in a layer. Different layers may use different
+  quantization modes (e.g. Inkling 2 Mini uses `nvfp4` with per-expert `global_scale` on layers
+  0–19 and `mxfp8` on layers 20–23); `inspect` records per-layer metadata in `manifest.json`.
+- **Looped layers (`loop_config`):** supported in `inspect`, `core.py` (visit-schedule decode
+  prefetch that skips loop wraparound boundaries), `session.py` (recursive `CacheList`
+  flattening), and `layermajor.py` (macro-chunked `layer_major` via `prefill_macro_chunk` to
+  bound cross-layer residual/bank RAM).
 - **The router can be called on its own:** a function from the hidden state to (expert ids,
   weights). If routing is spread across code that is hard to separate, note it in the PR.
 
@@ -147,8 +154,8 @@ Add a section named after the model. Copy an existing family's section and chang
 |---|---|
 | `packed` | the packed directory (section 3) |
 | `strategies`, `strategy` | which strategies the model offers, and the default |
-| `ram_gb`, `tiers` | RAM tier (GB) → pool cap (experts per layer). Size the caps from measured peak memory, not from the estimate. |
-| `prefill` | `chunk_major` for new families: `layer_major` is written for `qwen_softmax` only (`src/solera/layermajor.py` refuses others) |
+| `ram_gb`, `tiers`, `host_ram_tiers` | RAM tier (GB) → pool cap (uniform `int` or asymmetric per-layer table `{ default = N, "6-17" = M, "20-23" = K }`). Optional `host_ram_tiers` (e.g. `{ "16" = 8, "24" = 10 }`) auto-picks the default tier by host RAM. Size caps from measured peak memory, not from the estimate. |
+| `prefill`, `prefill_macro_chunk` | `chunk_major` for new families (`layer_major` has per-family `Steps` for Qwen, Gemma 4, GLM, and Inkling 2). Optional `prefill_macro_chunk` (e.g. `8192`) bounds cross-layer residual RAM on long prompts. |
 | `decode_prefetch` | experts per layer to prefetch during decode (0 = off). Pick it by measured speed. |
 | `path`, `fast_decode` | the pooled kernel path; `C` with `fast_decode = true` is the tested default |
 

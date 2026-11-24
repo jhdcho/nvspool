@@ -34,6 +34,7 @@ import importlib
 import mlx.core as mx
 from mlx_lm.models import gemma4_text, glm4_moe_lite, qwen3_next
 
+
 def _layers_mod(pkg):
     """mlx-lm >=0.32 (#2082) moved layer definitions into <model>.layers; fall back to <model>."""
     try:
@@ -137,16 +138,6 @@ def install(budget_mb=256):
     None or 0 restores stock."""
     if budget_mb:
         STATE["budget"] = int(budget_mb * 2**20)
-<<<<<<< HEAD
-        qwen3_next.scaled_dot_product_attention = blocked_sdpa
-        gemma4_text.scaled_dot_product_attention = gemma_sdpa
-        glm4_moe_lite.Glm4MoeLiteAttention.__call__ = glm_attention
-    else:
-        STATE["budget"] = None
-        qwen3_next.scaled_dot_product_attention = _STOCK
-        gemma4_text.scaled_dot_product_attention = _STOCK_GEMMA
-        glm4_moe_lite.Glm4MoeLiteAttention.__call__ = _STOCK_GLM_CALL
-=======
         if _STOCK is not None:
             _QWEN_MOD.scaled_dot_product_attention = blocked_sdpa
         if _STOCK_GEMMA is not None:
@@ -161,7 +152,6 @@ def install(budget_mb=256):
             _GEMMA_MOD.scaled_dot_product_attention = _STOCK_GEMMA
         if _STOCK_GLM_CALL is not None:
             _GLM_MOD.Glm4MoeLiteAttention.__call__ = _STOCK_GLM_CALL
->>>>>>> a2bebfc (Support mlx-lm 0.32+ models layout alongside 0.31.x)
     return STATE
 
 

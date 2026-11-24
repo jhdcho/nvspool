@@ -139,7 +139,68 @@ class Gemma4Router:
         return self.scores(router, x)[0]
 
 
-ADAPTERS = {"qwen_softmax": QwenSoftmax, "glm_sigmoid": GlmSigmoid, "gemma4_router": Gemma4Router}
+class Inkling2Sigmoid:
+    """Sigmoid scores; top-k selection on sigmoid + e_score_correction_bias; weights the unbiased
+    sigmoid of the experts used, renormalised (+ 1e-20), times routed_scaling_factor; no shared
+    expert; float32 weighted sum cast back to input dtype. Matches
+    mlx_lm.models.inkling2.layers.TopKRouter and SparseMoeBlock."""
+
+    name = "inkling2_sigmoid"
+    split = False
+
+    def _stock(self, g, logits):
+        if mx.default_device() == mx.gpu and mx.metal.is_available():
+            try:
+                from mlx_lm.kernels.expert_routing import expert_routing
+                return expert_routing(
+                    logits,
+                    g.e_score_correction_bias,
+                    top_k=g.top_k,
+                    multiplier=1.0,
+                    score_eps=1e-20,
+                    route_scale=g.routed_scaling_factor,
+                )
+            except ImportError:
+                pass
+        scores = mx.sigmoid(logits)
+        biased = scores + g.e_score_correction_bias
+        k = g.top_k
+        inds = mx.argpartition(-biased, kth=k - 1, axis=-1)[..., :k]
+        w = mx.take_along_axis(scores, inds, axis=-1)
+        w = w / (w.sum(axis=-1, keepdims=True) + 1e-20)
+        return inds, w * g.routed_scaling_factor
+
+    def scores(self, block, x):
+        g = block.gate
+        logits = x.astype(mx.float32) @ g.weight.T
+        inds, stock_w = self._stock(g, logits)
+        rank = mx.sigmoid(logits) + g.e_score_correction_bias
+        return rank, (logits, inds, stock_w)
+
+    def wanted(self, block, gates):
+        return gates[1]
+
+    def weights(self, block, gates, used):
+        g = block.gate
+        logits, inds, stock_w = gates
+        w = mx.take_along_axis(mx.sigmoid(logits), used, axis=-1)
+        w = w / (w.sum(axis=-1, keepdims=True) + 1e-20)
+        w = w * g.routed_scaling_factor
+        if used.shape != inds.shape:
+            return w
+        same = (used.astype(inds.dtype) == inds).all(axis=-1, keepdims=True)
+        return mx.where(same, stock_w, w)
+
+    def combine(self, block, x, y, w):
+        return (y.astype(mx.float32) * w[..., None]).sum(axis=-2).astype(x.dtype)
+
+    def predict(self, block, x):
+        g = block.gate
+        return mx.sigmoid(x.astype(mx.float32) @ g.weight.T) + g.e_score_correction_bias
+
+
+ADAPTERS = {"qwen_softmax": QwenSoftmax, "glm_sigmoid": GlmSigmoid, "gemma4_router": Gemma4Router,
+            "inkling2_sigmoid": Inkling2Sigmoid}
 
 
 def get(name):
