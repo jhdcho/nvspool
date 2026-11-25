@@ -96,6 +96,11 @@ class Profile:
         return [f"{self.name}:{s}" for s in self.strategies]
 
 
+def list_names(profiles=PROFILES):
+    """Every profile name defined in profiles.toml, in file order."""
+    return list(tomllib.loads(Path(profiles).read_text()))
+
+
 def split_name(model):
     """'qwen36-35b:top4' -> ('qwen36-35b', 'top4'); no tag -> (name, None)."""
     name, _, tag = (model or "").partition(":")

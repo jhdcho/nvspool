@@ -192,6 +192,15 @@ def main():
     assert "!e.isComposing" in BASELINE_HTML
     assert "chatEpoch" in BASELINE_HTML
     assert "/v1/chat/completions" in BASELINE_HTML and "/v1/models" in BASELINE_HTML and "/stats" in BASELINE_HTML
+    assert "/v1/models/load" in BASELINE_HTML and "/v1/models/unload" in BASELINE_HTML
+    assert "optgroup" in BASELINE_HTML and "autoScroll" in BASELINE_HTML and "isNearBottom" in BASELINE_HTML
+    from solera.core import _alt_prefix, _resolve_compat
+    assert _alt_prefix("language_model.model.layers.0.mlp") == "model.language_model.layers.0.mlp"
+    assert _alt_prefix("model.language_model.layers.0.experts") == "language_model.model.layers.0.experts"
+    assert _alt_prefix("language_model.lm_head") == "lm_head"
+    fake_032 = type("M", (), {"model": type("IM", (), {"language_model": type("TM", (), {"layers": [type("L", (), {"mlp": "ok"})()]})()})()})()
+    obj, resolved = _resolve_compat(fake_032, "language_model.model.layers.0.mlp")
+    assert obj == "ok" and resolved == "model.language_model.layers.0.mlp"
 
     # 10. Server rejects max_tokens=0, negative max_tokens, and boolean numeric fields with HTTP 400.
     class FakeProfile:
@@ -246,6 +255,117 @@ def main():
     })()
     eng.set_strategy("exact")
     assert cleared == [True], "switching from top4 to exact must clear prefix cache"
+
+    # 12. storage.discover_stores + wrapper (lazy) mode + live model switching + unload-before-load.
+    from solera.chat import format_stats
+    from solera.serve import Worker
+    with tempfile.TemporaryDirectory() as d2:
+        models_dir = Path(d2) / "packed"
+        for mname in ("qwen36-35b", "gemma4-26b"):
+            md = models_dir / mname
+            md.mkdir(parents=True)
+            (md / "manifest.json").write_text(json.dumps({"layout": "packed"}))
+            (md / "core.safetensors").write_bytes(b"x")
+            (md / "experts.bin").write_bytes(b"x")
+        # Shared copy whose source is missing must be ignored
+        bad_shared = models_dir / "glm47-flash-shared"
+        bad_shared.mkdir(parents=True)
+        (bad_shared / "manifest.json").write_text(json.dumps({"layout": "source", "source": str(Path(d2) / "missing")}))
+        (bad_shared / "core.safetensors").write_bytes(b"x")
+
+        cat = storage.discover_stores(models_dirs=[models_dir])
+        assert set(cat) >= {"qwen36-35b", "gemma4-26b"} and "glm47-flash" not in cat, cat
+
+        events = []
+
+        class SwitchFakeEngine:
+            def __init__(self, name, strategy, ram_gb=10):
+                self.p = Profile(name=name, packed=cat[name]["store"], strategy=strategy,
+                                 strategies=tuple(cat[name]["strategies"]), ram_gb=ram_gb or 10)
+                self.strategy = strategy
+                self.started = 100
+                self.tool_parser = None
+                self.tok = type("T", (), {"tool_parser": None})()
+                events.append(f"open:{name}")
+
+            def set_strategy(self, s):
+                events.append(f"strategy:{self.p.name}:{s}")
+                self.strategy = s
+
+            def status(self):
+                return {"model": f"{self.p.name}:{self.strategy}", "name": self.p.name,
+                        "strategy": self.strategy, "ram_gb": self.p.ram_gb, "cap": self.p.cap,
+                        "path": "C", "context": 32768, "requests": 0, "uptime_s": 1.0,
+                        "phys_footprint_gb": 5.0, "peak_phys_footprint_gb": 5.0,
+                        "mx_active_gb": 4.0, "pool_experts": 10, "last_request": None}
+
+            def complete(self, messages, strategy=None, **kw):
+                if strategy and strategy != self.strategy:
+                    self.set_strategy(strategy)
+                return {"ids": [1], "raw_text": f"hi from {self.p.name}:{self.strategy}",
+                        "content": f"hi from {self.p.name}:{self.strategy}", "tool_texts": [],
+                        "finish_reason": "stop", "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+                        "stats": {"model": f"{self.p.name}:{self.strategy}"}}
+
+            def close(self):
+                events.append(f"close:{self.p.name}")
+
+        def open_fn(name, strategy=None, ram_gb=None):
+            if name == "fail-model":
+                raise RuntimeError("boom")
+            return SwitchFakeEngine(name, strategy or cat[name]["default_strategy"], ram_gb)
+
+        w = Worker(make_engine=None, catalog=cat, open_model=open_fn)
+        w.start()
+        w.ready.wait()
+        try:
+            app2 = create_app(w)
+            routes = {getattr(r, "path", None): r.endpoint for r in app2.routes}
+
+            # Wrapper mode starts idle (no model loaded)
+            st0 = routes["/stats"]()
+            assert st0["model"] is None and st0["can_switch"] is True
+            assert "none loaded" in format_stats(st0)
+            m0 = routes["/v1/models"]()
+            assert len(m0["data"]) >= 4 and all(not x["loaded"] for x in m0["data"])
+
+            # Chat without model while idle -> HTTP 400
+            r_no_model = asyncio.run(routes["/v1/chat/completions"](FakeReq({"messages": [{"role": "user", "content": "hi"}]})))
+            assert r_no_model.status_code == 400
+
+            # Explicit load qwen36-35b:top4
+            st1 = asyncio.run(routes["/v1/models/load"](FakeReq({"model": "qwen36-35b:top4"})))
+            assert st1["model"] == "qwen36-35b:top4"
+            assert events == ["open:qwen36-35b"]
+
+            # Strategy-only switch on same model -> zero reload!
+            st1b = asyncio.run(routes["/v1/models/load"](FakeReq({"model": "qwen36-35b:exact"})))
+            assert st1b["model"] == "qwen36-35b:exact"
+            assert events == ["open:qwen36-35b", "strategy:qwen36-35b:exact"]
+
+            # Live switch to gemma4-26b: MUST close qwen36-35b BEFORE opening gemma4-26b!
+            st2 = asyncio.run(routes["/v1/models/load"](FakeReq({"model": "gemma4-26b:top4"})))
+            assert st2["model"] == "gemma4-26b:top4"
+            assert events == ["open:qwen36-35b", "strategy:qwen36-35b:exact", "close:qwen36-35b", "open:gemma4-26b"], events
+
+            # Auto-swap on /v1/chat/completions back to qwen36-35b:top4
+            chat_out = asyncio.run(routes["/v1/chat/completions"](
+                FakeReq({"model": "qwen36-35b:top4", "messages": [{"role": "user", "content": "hi"}]})))
+            assert chat_out["choices"][0]["message"]["content"] == "hi from qwen36-35b:top4"
+            assert events[-2:] == ["close:gemma4-26b", "open:qwen36-35b"], events
+
+            # Validation errors: unknown model (404), bad strategy (400), invalid ram_gb (400)
+            assert asyncio.run(routes["/v1/models/load"](FakeReq({"model": "nope"}))).status_code == 404
+            assert asyncio.run(routes["/v1/models/load"](FakeReq({"model": "gemma4-26b:top2"}))).status_code == 400
+            assert asyncio.run(routes["/v1/models/load"](FakeReq({"model": "gemma4-26b", "ram_gb": True}))).status_code == 400
+            assert asyncio.run(routes["/v1/models/load"](FakeReq({"model": "gemma4-26b", "ram_gb": 99}))).status_code == 400
+
+            # Unload returns cleanly to idle wrapper mode
+            st3 = asyncio.run(routes["/v1/models/unload"]())
+            assert st3["model"] is None and events[-1] == "close:qwen36-35b"
+        finally:
+            w.submit(None)
+            w.join(timeout=2)
 
     print("test_pull_and_webui: all passed")
 

@@ -1,29 +1,36 @@
-"""OpenAI-compatible server.
+"""OpenAI-compatible server with optional wrapper (lazy-load) mode and live model switching.
 
-    python -m solera serve [qwen36-35b] [--port 11500] [--host 127.0.0.1] [--cap N | --ram-gb G] [--path A]
-    python -m solera ps [--port 11500]
+    python -m solera serve [model] [--port 11500] [--host 127.0.0.1] [--models-dir DIR] [--lazy]
+    python -m solera app   [model] [--port 11500] [--models-dir DIR] [--lazy]
+    python -m solera ps    [--port 11500]
 
-Endpoints: POST /v1/chat/completions (streaming and not, tools and tool calls, usage),
-GET /v1/models (one entry per strategy tag), GET /stats, GET / (a placeholder page).
+Start with a designated model to preload it immediately (while still allowing live switching
+to sibling models on disk), or omit the model / pass --lazy to open immediately at 0 GB MLX
+RAM and load whichever model the user picks in the browser or via the API.
 
-A small FastAPI app rather than a subclass of mlx_lm/server.py: the runtime has to be
-told where each prompt chunk and each decode token starts (begin_chunk / begin_token),
-which mlx-lm's generation loop does not do. Tool-call formatting and message content
-handling are mlx-lm's (ToolCallFormatter, the tokenizer's tool parser).
+Endpoints:
+  POST /v1/chat/completions   (streaming & non-streaming, tools, auto-swaps model if needed)
+  GET  /v1/models             (all locally ready model:strategy entries)
+  POST /v1/models/load        (explicitly load or switch model / strategy)
+  POST /v1/models/unload      (unload active model back to 0 GB MLX RAM)
+  GET  /stats                 (live RAM, tok/s, active/loading model, available models)
+  GET  /                      (100%-offline baseline web chat UI)
 
-One model process, one request at a time (batch size 1): a single worker thread loads
-the model and runs requests in arrival order; the rest wait in its queue. A streaming
-client that disconnects stops its request after the current token.
+One model in RAM, one request at a time (batch size 1): a single worker thread owns all MLX
+state. Switching models strictly unloads the previous model (closing ExpertStore and releasing
+path-C slot tensors) before loading the next one.
 """
 
 import argparse
 import asyncio
+import gc
 import json
 import queue
 import sys
 import threading
 import time
 import uuid
+from pathlib import Path
 
 DONE = object()
 
@@ -39,23 +46,98 @@ class Job:
         self.loop.call_soon_threadsafe(self.events.put_nowait, item)
 
 
-class Worker(threading.Thread):
-    """Owns the engine. MLX work happens only on this thread."""
+def _idle_status(started):
+    from solera.sysmem import rusage
+    fp = rusage()
+    try:
+        import mlx.core as mx
+        mx_gb = mx.get_active_memory() / 1e9
+    except Exception:
+        mx_gb = 0.0
+    return {
+        "model": None, "name": None, "strategy": None, "ram_gb": None, "cap": None,
+        "path": None, "context": None, "requests": 0, "uptime_s": time.time() - started,
+        "phys_footprint_gb": fp["phys_footprint"] / 1e9,
+        "peak_phys_footprint_gb": fp["peak_phys_footprint"] / 1e9,
+        "mx_active_gb": mx_gb, "pool_experts": 0, "last_request": None,
+    }
 
-    def __init__(self, make_engine):
+
+class Worker(threading.Thread):
+    """Owns the engine. All MLX work (loading, unloading, inference) happens only on this thread."""
+
+    def __init__(self, make_engine=None, catalog=None, open_model=None):
         super().__init__(daemon=True, name="runtime-worker")
         self.make_engine = make_engine
+        self.catalog = dict(catalog) if catalog else {}
+        self.open_model = open_model
         self.jobs = queue.Queue()
         self.ready = threading.Event()
         self.engine = None
         self.error = None
         self.busy = False
-        self.status_cache = {}
+        self.loading = None
+        self.started = time.time()
+        self.status_cache = _idle_status(self.started)
+
+    def _register_loaded(self, eng):
+        p = eng.p
+        if p.name not in self.catalog:
+            self.catalog[p.name] = {
+                "name": p.name, "store": str(p.packed), "storage": "fast",
+                "default_strategy": p.strategy, "strategies": list(getattr(p, "strategies", (p.strategy,))),
+                "model_names": p.model_names(), "ram_gb": p.ram_gb,
+                "tiers": sorted(getattr(p, "tiers", ())) if getattr(p, "tiers", None) else [],
+                "size_gb": getattr(p, "size_gb", 0.0),
+            }
+
+    def _unload_current(self):
+        if self.engine is not None:
+            eng = self.engine
+            self.engine = None
+            if hasattr(eng, "close"):
+                eng.close()
+            else:
+                gc.collect()
+                try:
+                    import mlx.core as mx
+                    mx.clear_cache()
+                except Exception:
+                    pass
+        self.status_cache = _idle_status(self.started)
+
+    def _load_model(self, name, strategy=None, ram_gb=None):
+        if (self.engine is not None and self.engine.p.name == name
+                and (ram_gb is None or ram_gb == getattr(self.engine.p, "ram_gb", None))):
+            if strategy and strategy != self.engine.strategy:
+                self.engine.set_strategy(strategy)
+            self.status_cache = self.engine.status()
+            return self.status()
+        if self.open_model is None:
+            raise ValueError(f"server cannot switch to {name!r}; restart with that model")
+        self._unload_current()
+        self.loading = name
+        try:
+            eng = self.open_model(name, strategy=strategy, ram_gb=ram_gb)
+            self.engine = eng
+            self._register_loaded(eng)
+            self.status_cache = eng.status()
+        except Exception:
+            self.engine = None
+            self.status_cache = _idle_status(self.started)
+            raise
+        finally:
+            self.loading = None
+        return self.status()
 
     def run(self):
         try:
-            self.engine = self.make_engine()
-            self.status_cache = self.engine.status()
+            if self.make_engine is not None:
+                self.engine = self.make_engine()
+                self._register_loaded(self.engine)
+                self.status_cache = self.engine.status()
+            else:
+                self.status_cache = _idle_status(self.started)
         except BaseException as e:        # reported by serve()
             self.error = e
             self.ready.set()
@@ -70,15 +152,27 @@ class Worker(threading.Thread):
                 continue
             self.busy = True
             try:
-                job.args["on_text"] = lambda t: job.emit(("text", t))
-                job.args["stop"] = job.cancel.is_set
-                job.emit(("result", self.engine.complete(**job.args)))
+                if job.kind == "load":
+                    job.emit(("result", self._load_model(**job.args)))
+                elif job.kind == "unload":
+                    self._unload_current()
+                    job.emit(("result", self.status()))
+                else:
+                    args = dict(job.args)
+                    target = args.pop("_target_model", None)
+                    if target and (self.engine is None or self.engine.p.name != target):
+                        self._load_model(target, strategy=args.get("strategy"))
+                    if self.engine is None:
+                        raise ValueError("no model loaded; select a model first")
+                    args["on_text"] = lambda t: job.emit(("text", t))
+                    args["stop"] = job.cancel.is_set
+                    job.emit(("result", self.engine.complete(**args)))
             except Exception as e:
                 job.emit(("error", e))
             finally:
                 self.busy = False
                 try:
-                    self.status_cache = self.engine.status()
+                    self.status_cache = self.engine.status() if self.engine is not None else _idle_status(self.started)
                 except Exception:
                     pass
                 job.emit(DONE)
@@ -86,10 +180,27 @@ class Worker(threading.Thread):
     def submit(self, job):
         self.jobs.put(job)
 
+    def available(self):
+        if self.catalog:
+            return dict(self.catalog)
+        if self.engine is not None:
+            p = self.engine.p
+            return {p.name: {
+                "name": p.name, "store": str(getattr(p, "packed", "")), "storage": "fast",
+                "default_strategy": p.strategy, "strategies": list(getattr(p, "strategies", (p.strategy,))),
+                "model_names": p.model_names(), "ram_gb": getattr(p, "ram_gb", None),
+                "tiers": sorted(getattr(p, "tiers", ())) if getattr(p, "tiers", None) else [],
+                "size_gb": getattr(p, "size_gb", 0.0),
+            }}
+        return {}
+
     def status(self):
         s = dict(self.status_cache)
         s["busy"] = self.busy
         s["queued"] = self.jobs.qsize()
+        s["loading"] = self.loading
+        s["available_models"] = list(self.available())
+        s["can_switch"] = self.open_model is not None
         return s
 
 
@@ -123,23 +234,122 @@ def create_app(worker):
     from fastapi.responses import HTMLResponse, StreamingResponse
 
     from solera.chat import ImageContent
-    from solera.profile import STRATEGIES, split_name
+    from solera.profile import split_name
 
     app = FastAPI(title="solera")
 
     def engine():
         return worker.engine
 
+    def avail():
+        if hasattr(worker, "available"):
+            return worker.available()
+        e = engine()
+        if e is None:
+            return {}
+        return {e.p.name: {
+            "name": e.p.name, "default_strategy": e.p.strategy,
+            "strategies": list(getattr(e.p, "strategies", (e.p.strategy,))),
+            "model_names": e.p.model_names(),
+            "ram_gb": getattr(e.p, "ram_gb", None),
+            "tiers": sorted(getattr(e.p, "tiers", ())) if getattr(e.p, "tiers", None) else [],
+            "storage": "fast",
+        }}
+
+    def all_model_ids(av):
+        return [mid for info in av.values() for mid in info["model_names"]]
+
     @app.get("/v1/models")
     def models():
         e = engine()
-        now = int(e.started)
-        return {"object": "list", "data": [
-            {"id": n, "object": "model", "created": now, "owned_by": "local"} for n in e.p.model_names()]}
+        av = avail()
+        now = int(getattr(e, "started", getattr(worker, "started", time.time())))
+        loaded_name = e.p.name if e is not None else None
+        active_id = f"{e.p.name}:{e.strategy}" if e is not None else None
+        ordered = []
+        if loaded_name and loaded_name in av:
+            ordered.append(av[loaded_name])
+        for name, info in av.items():
+            if name != loaded_name:
+                ordered.append(info)
+        data = []
+        for info in ordered:
+            is_loaded = info["name"] == loaded_name
+            for mid in info["model_names"]:
+                _, tag = split_name(mid)
+                data.append({
+                    "id": mid, "object": "model", "created": now, "owned_by": "local",
+                    "model_name": info["name"], "strategy": tag or info["default_strategy"],
+                    "loaded": is_loaded, "active": mid == active_id,
+                    "storage": info.get("storage", "fast"),
+                    "ram_gb": info.get("ram_gb"), "tiers": info.get("tiers", []),
+                })
+        return {"object": "list", "data": data}
 
     @app.get("/stats")
     def stats():
         return worker.status()
+
+    @app.post("/v1/models/load")
+    async def load_model(request: Request):
+        try:
+            body = await request.json()
+        except Exception:
+            return _error(400, "body is not JSON")
+        raw = body.get("model")
+        if not isinstance(raw, str) or not raw.strip():
+            return _error(400, "model must be a non-empty string")
+        try:
+            name, tag = split_name(raw.strip())
+        except ValueError as err:
+            return _error(400, str(err))
+        av = avail()
+        if name not in av:
+            have = ", ".join(all_model_ids(av)) or "(none)"
+            return _error(404, f"model {raw!r} not found; have {have}", "not_found_error")
+        info = av[name]
+        if tag is not None and tag not in info["strategies"]:
+            return _error(400, f"{name}: strategy {tag!r} not offered; use one of {', '.join(info['strategies'])}")
+        ram_gb = body.get("ram_gb")
+        if ram_gb is not None:
+            if isinstance(ram_gb, bool) or not isinstance(ram_gb, int) or ram_gb <= 0:
+                return _error(400, "ram_gb must be a positive integer")
+            if info.get("tiers") and ram_gb not in info["tiers"]:
+                return _error(400, f"{name}: no {ram_gb} GB tier (have {', '.join(f'{t} GB' for t in info['tiers'])})")
+        job = Job("load", {"name": name, "strategy": tag, "ram_gb": ram_gb}, asyncio.get_running_loop())
+        worker.submit(job)
+        result, failure = None, None
+        while True:
+            item = await job.events.get()
+            if item is DONE:
+                break
+            if item[0] == "result":
+                result = item[1]
+            elif item[0] == "error":
+                failure = item[1]
+        if failure is not None:
+            return _error(400 if isinstance(failure, ValueError) else 500, str(failure),
+                          "invalid_request_error" if isinstance(failure, ValueError) else "server_error")
+        return result
+
+    @app.post("/v1/models/unload")
+    async def unload_model():
+        if getattr(worker, "open_model", None) is None:
+            return _error(400, "unload requires a switchable server")
+        job = Job("unload", {}, asyncio.get_running_loop())
+        worker.submit(job)
+        result, failure = None, None
+        while True:
+            item = await job.events.get()
+            if item is DONE:
+                break
+            if item[0] == "result":
+                result = item[1]
+            elif item[0] == "error":
+                failure = item[1]
+        if failure is not None:
+            return _error(500, str(failure), "server_error")
+        return result
 
     @app.get("/", response_class=HTMLResponse)
     def index():
@@ -153,13 +363,28 @@ def create_app(worker):
         except Exception:
             return _error(400, "body is not JSON")
         e = engine()
-        try:
-            name, tag = split_name(body.get("model") or e.p.name)
-        except ValueError as err:
-            return _error(400, str(err))
-        if name != e.p.name:
-            return _error(404, f"model {body.get('model')!r} not found; have {', '.join(e.p.model_names())}",
-                          "not_found_error")
+        av = avail()
+        raw_model = body.get("model")
+        if not raw_model:
+            if e is None:
+                return _error(400, "no model loaded; select a model or specify 'model'")
+            name, tag = e.p.name, None
+        else:
+            if not isinstance(raw_model, str):
+                return _error(400, "model must be a string")
+            try:
+                name, tag = split_name(raw_model)
+            except ValueError as err:
+                return _error(400, str(err))
+        if name not in av:
+            have = ", ".join(all_model_ids(av)) or "(none)"
+            return _error(404, f"model {raw_model!r} not found; have {have}", "not_found_error")
+        info = av[name]
+        if (e is None or name != e.p.name) and getattr(worker, "open_model", None) is None:
+            have = ", ".join(e.p.model_names()) if e is not None else "(none)"
+            return _error(404, f"model {raw_model!r} not found; have {have}", "not_found_error")
+        if tag is not None and tag not in info["strategies"]:
+            return _error(400, f"{name}: strategy {tag!r} not offered; use one of {', '.join(info['strategies'])}")
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
             return _error(400, "messages must be a non-empty list")
@@ -178,6 +403,7 @@ def create_app(worker):
             return _error(400, str(err))
         except ValueError as err:
             return _error(400, str(err))
+
         def _num(val, cast, default=None):
             if val is None:
                 return default
@@ -197,12 +423,14 @@ def create_app(worker):
             return _error(400, "max_tokens must be a positive integer")
         if stop is not None and not (isinstance(stop, list) and all(isinstance(x, str) for x in stop)):
             return _error(400, "stop must be a string or a list of strings")
-        args = {"messages": messages, "tools": tools, "strategy": tag or e.p.strategy,   # no tag: the profile default, not the last request's
+        default_strat = e.p.strategy if (e is not None and e.p.name == name) else info["default_strategy"]
+        strat = tag or default_strat              # no tag: the profile default, not the last request's
+        args = {"_target_model": name, "messages": messages, "tools": tools, "strategy": strat,
                 "max_tokens": max_tokens, "temperature": temperature, "top_p": top_p,
                 "seed": seed, "stop_strings": stop}
         job = Job("chat", args, asyncio.get_running_loop())
         worker.submit(job)
-        model = f"{name}:{tag or e.p.strategy}"
+        model = f"{name}:{strat}"
         cid, created = f"chatcmpl-{uuid.uuid4().hex[:24]}", int(time.time())
 
         if not body.get("stream"):
@@ -220,7 +448,7 @@ def create_app(worker):
             if failure is not None:
                 return _error(400 if isinstance(failure, ValueError) else 500, str(failure),
                               "invalid_request_error" if isinstance(failure, ValueError) else "server_error")
-            calls = _tool_calls(e, result["tool_texts"], tools, False)
+            calls = _tool_calls(engine(), result["tool_texts"], tools, False)
             msg = {"role": "assistant", "content": result["content"] or (None if calls else "")}
             if calls:
                 msg["tool_calls"] = calls
@@ -256,7 +484,7 @@ def create_app(worker):
                         yield f"data: {json.dumps(err)}\n\n"
                     elif item[0] == "result":
                         r = item[1]
-                        calls = _tool_calls(e, r["tool_texts"], tools, True)
+                        calls = _tool_calls(engine(), r["tool_texts"], tools, True)
                         if calls:
                             yield chunk({"tool_calls": calls})
                         yield chunk({}, r["finish_reason"])
@@ -272,18 +500,27 @@ def create_app(worker):
     return app
 
 
-def serve(make_engine, host="127.0.0.1", port=11500, open_browser=False):
+def serve(make_engine=None, host="127.0.0.1", port=11500, open_browser=False,
+          catalog=None, open_model=None):
     import uvicorn
-    worker = Worker(make_engine)
+    worker = Worker(make_engine, catalog=catalog, open_model=open_model)
     worker.start()
-    print("loading...", flush=True)
+    if make_engine is not None:
+        print("loading...", flush=True)
     worker.ready.wait()
     if worker.error is not None:
         raise worker.error
     e = worker.engine
     url = f"http://{host}:{port}"
-    print(f"serving {', '.join(e.p.model_names())} (default {e.p.name}:{e.strategy}, cap {e.p.cap}, "
-          f"path {e.p.path}) on {url}", flush=True)
+    avail = worker.available()
+    if e is not None:
+        others = [n for n in avail if n != e.p.name]
+        extra = f" (switchable: {', '.join(others)})" if others else ""
+        print(f"serving {', '.join(e.p.model_names())} (default {e.p.name}:{e.strategy}, cap {e.p.cap}, "
+              f"path {e.p.path}) on {url}{extra}", flush=True)
+    else:
+        names = ", ".join(avail) if avail else "none found (run 'solera pull <model>' or pass '--models-dir')"
+        print(f"wrapper mode on {url} — no model loaded yet (available: {names})", flush=True)
     print(f"baseline web app: {url}/", flush=True)
     if open_browser:
         import webbrowser
@@ -307,21 +544,56 @@ def ps(port=11500, host="127.0.0.1"):
 
 def main(argv, open_browser=False):
     ap = argparse.ArgumentParser(prog="solera app" if open_browser else "solera serve")
-    ap.add_argument("model", nargs="?", default="qwen36-35b")
+    ap.add_argument("model", nargs="?", default=None,
+                    help="model to preload at startup (omit to start in wrapper mode and pick in the browser)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=11500)
     ap.add_argument("--cap", type=int)
     ap.add_argument("--ram-gb", type=int, help="memory tier from the profile's tiers table (e.g. 10, 8, 6)")
     ap.add_argument("--path")
+    ap.add_argument("--models-dir", action="append", default=[], metavar="DIR",
+                    help="directory containing ready fast/shared model stores to expose for switching (repeatable)")
+    ap.add_argument("--lazy", action="store_true",
+                    help="start immediately without preloading a model; load on selection in the browser or API")
     from solera import storage
-    from solera.profile import resolve
+    from solera.chat import open_engine
+    from solera.profile import resolve, split_name
     storage.add_args(ap)
     a = ap.parse_args(argv)
-    store = storage.ensure(resolve(a.model, cap=a.cap, path=a.path, ram_gb=a.ram_gb), a.storage, a.src, a.store_dir, a.side)
-    print(f"serving {store} ({storage.kind(store)} copy)", flush=True)
-    from solera.chat import open_engine
-    serve(lambda: open_engine(a.model, a.cap, a.path, ram_gb=a.ram_gb, store=store),
-          a.host, a.port, open_browser=open_browser)
+
+    models_dirs = list(a.models_dir)
+    if a.store_dir:
+        models_dirs.append(str(Path(a.store_dir).expanduser().parent))
+    if a.src and storage.kind(a.src):
+        models_dirs.append(str(Path(a.src).expanduser().parent))
+
+    overrides = {}
+    initial_model = a.model if (a.model and not a.lazy) else None
+    initial_store = None
+    initial_base = None
+    if initial_model is not None:
+        initial_base, _ = split_name(initial_model)
+        p0 = resolve(initial_model, cap=a.cap, path=a.path, ram_gb=a.ram_gb)
+        initial_store = storage.ensure(p0, a.storage, a.src, a.store_dir, a.side)
+        overrides[initial_base] = initial_store
+        models_dirs.append(str(Path(initial_store).expanduser().parent))
+        print(f"serving {initial_store} ({storage.kind(initial_store)} copy)", flush=True)
+
+    catalog = storage.discover_stores(models_dirs=models_dirs, storage=a.storage, overrides=overrides)
+
+    def _open_model(name, strategy=None, ram_gb=None):
+        entry = catalog.get(name)
+        if entry is None:
+            raise ValueError(f"model {name!r} is not installed locally")
+        cap = a.cap if (a.cap is not None and name == initial_base) else None
+        use_ram = ram_gb if ram_gb is not None else (a.ram_gb if a.ram_gb in entry["tiers"] else None)
+        return open_engine(name, cap=cap, path=a.path, strategy=strategy, ram_gb=use_ram, store=entry["store"])
+
+    make_eng = (
+        (lambda: open_engine(initial_model, a.cap, a.path, ram_gb=a.ram_gb, store=initial_store))
+        if initial_model is not None else None
+    )
+    serve(make_eng, a.host, a.port, open_browser=open_browser, catalog=catalog, open_model=_open_model)
 
 
 def app_main(argv):

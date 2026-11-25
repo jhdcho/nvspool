@@ -111,16 +111,20 @@ In-chat commands: `/set strategy exact`, `/stats`, `/clear`, `/bye`.
 ### 2. Baseline web app (local browser UI)
 
 ```bash
-uv run solera app qwen36-35b --port 11500
+uv run solera app                     # wrapper mode: opens browser immediately, pick any local model to load
+uv run solera app qwen36-35b          # preload qwen36-35b, with live switching to other local models
 ```
 
 Starts the local server on `127.0.0.1:11500` and opens the built-in, zero-CDN offline chat UI in
-your browser (model/strategy switcher, streaming replies, Stop, New chat, live RAM and tok/s).
+your browser (live model & strategy switcher, Unload to free RAM, streaming replies, Stop, New chat,
+live RAM and tok/s). Switching models unloads the previous model before loading the next so only one
+model is held in RAM at a time.
 
 ### 3. OpenAI-compatible server (for apps, editors, and agents)
 
 ```bash
 uv run solera serve qwen36-35b --port 11500
+uv run solera serve --lazy --models-dir ~/models/packed --port 11500
 ```
 
 Binds to `127.0.0.1` only. Point any OpenAI-compatible client or agent (or `curl`) at

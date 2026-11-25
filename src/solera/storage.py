@@ -40,6 +40,68 @@ def default_dir(profile, storage):
     return profile.packed if storage == "fast" else profile.packed.rstrip("/") + "-shared"
 
 
+def _store_ready(d):
+    """Return 'fast' or 'shared' if d is a usable store (shared also checks its source exists)."""
+    k = kind(d)
+    if k != "shared":
+        return k
+    try:
+        src = json.loads((Path(d) / "manifest.json").read_text()).get("source")
+        return "shared" if src and Path(src).exists() else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def discover_stores(models_dirs=None, storage="fast", profiles=None, overrides=None):
+    """Find locally ready fast/shared stores for profiles in profiles.toml.
+
+    Returns an ordered dict {profile_name: entry} with validated store paths.
+    overrides: optional {profile_name: store_path} for an explicitly provided --from/--store-dir.
+    """
+    from solera.profile import PROFILES, list_names, resolve
+    prof_path = profiles or PROFILES
+    alt = "shared" if storage == "fast" else "fast"
+    roots = []
+    for raw in (models_dirs or ()):
+        if raw:
+            p = Path(raw).expanduser()
+            if p not in roots:
+                roots.append(p)
+    overrides = overrides or {}
+    found = {}
+    for name in list_names(prof_path):
+        p = resolve(name, profiles=prof_path)
+        cands = []
+        if name in overrides and overrides[name]:
+            cands.append(Path(overrides[name]).expanduser())
+        for root in roots:
+            cands.append(root / name if storage == "fast" else root / f"{name}-shared")
+            cands.append(root / f"{name}-shared" if storage == "fast" else root / name)
+        cands.append(Path(default_dir(p, storage)))
+        cands.append(Path(default_dir(p, alt)))
+        seen = set()
+        for c in cands:
+            key = str(c)
+            if key in seen:
+                continue
+            seen.add(key)
+            k = _store_ready(c)
+            if k is not None:
+                found[name] = {
+                    "name": name,
+                    "store": str(c),
+                    "storage": k,
+                    "default_strategy": p.strategy,
+                    "strategies": list(p.strategies),
+                    "model_names": p.model_names(),
+                    "ram_gb": p.ram_gb,
+                    "tiers": sorted(p.tiers),
+                    "size_gb": p.size_gb,
+                }
+                break
+    return found
+
+
 def ensure(profile, storage="fast", src=None, out=None, side=False, log=print):
     """The model directory to open for this profile and choice; makes it when needed."""
     from solera.store import check_source, index, pack, verify
