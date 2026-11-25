@@ -57,7 +57,7 @@ def test_split():
     assert split_tool_blocks("a<tool_call>x", s, e, final=True) == ("a<tool_call>x", [], False)
     assert split_name("qwen36-35b:top4") == ("qwen36-35b", "top4")
     p = resolve("qwen36-35b:top6")
-    assert (p.strategy, p.cap, p.chunk, p.context, p.prefill_deterministic) == ("top6", 71, 2048, 32768, True), p
+    assert (p.strategy, p.cap, p.chunk, p.context, p.prefill_deterministic) == ("top6", 71, 2048, 131072, True), p
     assert resolve("qwen36-35b").strategy == "top4"
     return "ok"
 

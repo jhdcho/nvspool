@@ -13,7 +13,7 @@ ram_gb = 10              # 10 -> cap 71, 15 -> cap 136; or set cap directly
 prefix_cache_gb = 1.0
 prefix_entries = 6       # each request stores two entries (prompt snapshot, prompt + reply)
 window = 32              # used by fill71
-context = 32768
+context = 131072
 chunk = 2048             # prefill chunk; same speed as 4,096 with 0.2-0.3 GB less memory
 attn_budget_mb = 256     # bound prefill attention scores (src/solera/attention.py); 0 = stock
 prefill = "layer_major"  # each expert read once per prompt; chunk_major = one sweep per chunk
@@ -37,7 +37,7 @@ tiers = { "10" = 50, "8" = 35, "6" = 20 }
 prefix_cache_gb = 1.0
 prefix_entries = 6
 window = 32
-context = 32768
+context = 131072
 chunk = 2048
 attn_budget_mb = 256
 prefill = "layer_major"
@@ -58,7 +58,7 @@ tiers = { "10" = 20 }
 prefix_cache_gb = 1.0
 prefix_entries = 6
 window = 32
-context = 32768
+context = 131072
 chunk = 2048
 attn_budget_mb = 256
 prefill = "layer_major"

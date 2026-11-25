@@ -171,6 +171,9 @@ uv run solera ps --port 11500
 ### Common flags (`run`, `app`, `serve`)
 
 - `--ram-gb 6|8|10|15`: choose a memory tier from the model table above (e.g. `gemma4-26b --ram-gb 6`).
+- `--context N`: override the prompt + reply context limit in tokens (e.g. `--context 65536` or
+  `--context 262144`; defaults to `131072`). Can also be adjusted live in **Settings** or via
+  `POST /v1/models/load` (`{"context": 65536}`) without reloading weights.
 - `<model>:exact` (or `:top4`, `:top2`, `:top6`): pick the expert-read strategy. `exact` matches the
   full resident model's tokens; the default reads the top half of each token's chosen experts.
 - `--storage fast|shared`: choose packed (default) or in-place shared storage (`--store-dir` sets a

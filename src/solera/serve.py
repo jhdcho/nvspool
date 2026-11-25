@@ -1,7 +1,7 @@
 """OpenAI-compatible server with optional wrapper (lazy-load) mode and live model switching.
 
-    python -m solera serve [model] [--port 11500] [--host 127.0.0.1] [--models-dir DIR] [--lazy]
-    python -m solera app   [model] [--port 11500] [--models-dir DIR] [--lazy]
+    python -m solera serve [model] [--port 11500] [--host 127.0.0.1] [--context T] [--models-dir DIR] [--lazy]
+    python -m solera app   [model] [--port 11500] [--context T] [--models-dir DIR] [--lazy]
     python -m solera ps    [--port 11500]
 
 Start with a designated model to preload it immediately (while still allowing live switching
@@ -52,7 +52,7 @@ class Job:
             pass
 
 
-def _idle_status(started):
+def _idle_status(started, context=None):
     from solera.sysmem import rusage
     fp = rusage()
     try:
@@ -62,21 +62,31 @@ def _idle_status(started):
         mx_gb = 0.0
     return {
         "model": None, "name": None, "strategy": None, "ram_gb": None, "cap": None,
-        "path": None, "context": None, "requests": 0, "uptime_s": time.time() - started,
+        "path": None, "context": context, "requests": 0, "uptime_s": time.time() - started,
         "phys_footprint_gb": fp["phys_footprint"] / 1e9,
         "peak_phys_footprint_gb": fp["peak_phys_footprint"] / 1e9,
         "mx_active_gb": mx_gb, "pool_experts": 0, "last_request": None,
     }
 
 
+def _apply_context(eng, ctx):
+    if ctx is None:
+        return
+    if hasattr(eng, "set_context"):
+        eng.set_context(ctx)
+    else:
+        eng.p.context = ctx
+
+
 class Worker(threading.Thread):
     """Owns the engine. All MLX work (loading, unloading, inference) happens only on this thread."""
 
-    def __init__(self, make_engine=None, catalog=None, open_model=None):
+    def __init__(self, make_engine=None, catalog=None, open_model=None, default_context=None):
         super().__init__(daemon=True, name="runtime-worker")
         self.make_engine = make_engine
         self.catalog = dict(catalog) if catalog else {}
         self.open_model = open_model
+        self.default_context = default_context
         self.jobs = queue.Queue()
         self.ready = threading.Event()
         self.engine = None
@@ -84,7 +94,7 @@ class Worker(threading.Thread):
         self.busy = False
         self.loading = None
         self.started = time.time()
-        self.status_cache = _idle_status(self.started)
+        self.status_cache = _idle_status(self.started, default_context)
 
     def _register_loaded(self, eng):
         p = eng.p
@@ -110,27 +120,58 @@ class Worker(threading.Thread):
                     mx.clear_cache()
                 except Exception:
                     pass
-        self.status_cache = _idle_status(self.started)
+        self.status_cache = _idle_status(self.started, self.default_context)
 
-    def _load_model(self, name, strategy=None, ram_gb=None):
+    def _call_open_model(self, name, strategy=None, ram_gb=None, context=None):
+        import inspect
+        kw = {"strategy": strategy, "ram_gb": ram_gb}
+        if context is not None:
+            try:
+                sig = inspect.signature(self.open_model)
+                if "context" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    kw["context"] = context
+            except (TypeError, ValueError):
+                pass
+        eng = self.open_model(name, **kw)
+        if context is not None:
+            _apply_context(eng, context)
+        return eng
+
+    def _load_model(self, name=None, strategy=None, ram_gb=None, context=None):
+        from solera.profile import validate_context
+        ctx = validate_context(context) if context is not None else None
+        if ctx is not None:
+            self.default_context = ctx
+        if name is None:
+            if self.engine is not None:
+                _apply_context(self.engine, ctx)
+                self.status_cache = self.engine.status()
+            else:
+                self.status_cache = _idle_status(self.started, self.default_context)
+            return self.status()
         if (self.engine is not None and self.engine.p.name == name
                 and (ram_gb is None or ram_gb == getattr(self.engine.p, "ram_gb", None))):
             if strategy and strategy != self.engine.strategy:
                 self.engine.set_strategy(strategy)
+            if ctx is not None:
+                _apply_context(self.engine, ctx)
             self.status_cache = self.engine.status()
             return self.status()
         if self.open_model is None:
             raise ValueError(f"server cannot switch to {name!r}; restart with that model")
         self._unload_current()
         self.loading = name
+        use_ctx = ctx if ctx is not None else self.default_context
         try:
-            eng = self.open_model(name, strategy=strategy, ram_gb=ram_gb)
+            eng = self._call_open_model(name, strategy=strategy, ram_gb=ram_gb, context=use_ctx)
             self.engine = eng
             self._register_loaded(eng)
             self.status_cache = eng.status()
         except Exception:
             self.engine = None
-            self.status_cache = _idle_status(self.started)
+            self.status_cache = _idle_status(self.started, self.default_context)
             raise
         finally:
             self.loading = None
@@ -140,10 +181,12 @@ class Worker(threading.Thread):
         try:
             if self.make_engine is not None:
                 self.engine = self.make_engine()
+                if self.default_context is not None:
+                    _apply_context(self.engine, self.default_context)
                 self._register_loaded(self.engine)
                 self.status_cache = self.engine.status()
             else:
-                self.status_cache = _idle_status(self.started)
+                self.status_cache = _idle_status(self.started, self.default_context)
         except BaseException as e:        # reported by serve()
             self.error = e
             self.ready.set()
@@ -214,7 +257,10 @@ class Worker(threading.Thread):
             finally:
                 self.busy = False
                 try:
-                    self.status_cache = self.engine.status() if self.engine is not None else _idle_status(self.started)
+                    self.status_cache = (
+                        self.engine.status() if self.engine is not None
+                        else _idle_status(self.started, self.default_context)
+                    )
                 except Exception:
                     pass
                 job.emit(DONE)
@@ -334,31 +380,41 @@ def create_app(worker):
 
     @app.post("/v1/models/load")
     async def load_model(request: Request):
+        from solera.profile import validate_context
         try:
             body = await request.json()
         except Exception:
             return _error(400, "body is not JSON")
+        context = body.get("context")
+        if context is not None:
+            try:
+                context = validate_context(context)
+            except ValueError as err:
+                return _error(400, str(err))
         raw = body.get("model")
-        if not isinstance(raw, str) or not raw.strip():
-            return _error(400, "model must be a non-empty string")
-        try:
-            name, tag = split_name(raw.strip())
-        except ValueError as err:
-            return _error(400, str(err))
-        av = avail()
-        if name not in av:
-            have = ", ".join(all_model_ids(av)) or "(none)"
-            return _error(404, f"model {raw!r} not found; have {have}", "not_found_error")
-        info = av[name]
-        if tag is not None and tag not in info["strategies"]:
-            return _error(400, f"{name}: strategy {tag!r} not offered; use one of {', '.join(info['strategies'])}")
-        ram_gb = body.get("ram_gb")
-        if ram_gb is not None:
-            if isinstance(ram_gb, bool) or not isinstance(ram_gb, int) or ram_gb <= 0:
-                return _error(400, "ram_gb must be a positive integer")
-            if info.get("tiers") and ram_gb not in info["tiers"]:
-                return _error(400, f"{name}: no {ram_gb} GB tier (have {', '.join(f'{t} GB' for t in info['tiers'])})")
-        job = Job("load", {"name": name, "strategy": tag, "ram_gb": ram_gb}, asyncio.get_running_loop())
+        if raw is None and context is not None:
+            name, tag, ram_gb = None, None, None
+        else:
+            if not isinstance(raw, str) or not raw.strip():
+                return _error(400, "model must be a non-empty string")
+            try:
+                name, tag = split_name(raw.strip())
+            except ValueError as err:
+                return _error(400, str(err))
+            av = avail()
+            if name not in av:
+                have = ", ".join(all_model_ids(av)) or "(none)"
+                return _error(404, f"model {raw!r} not found; have {have}", "not_found_error")
+            info = av[name]
+            if tag is not None and tag not in info["strategies"]:
+                return _error(400, f"{name}: strategy {tag!r} not offered; use one of {', '.join(info['strategies'])}")
+            ram_gb = body.get("ram_gb")
+            if ram_gb is not None:
+                if isinstance(ram_gb, bool) or not isinstance(ram_gb, int) or ram_gb <= 0:
+                    return _error(400, "ram_gb must be a positive integer")
+                if info.get("tiers") and ram_gb not in info["tiers"]:
+                    return _error(400, f"{name}: no {ram_gb} GB tier (have {', '.join(f'{t} GB' for t in info['tiers'])})")
+        job = Job("load", {"name": name, "strategy": tag, "ram_gb": ram_gb, "context": context}, asyncio.get_running_loop())
         worker.submit(job)
         result, failure = None, None
         while True:
@@ -634,9 +690,9 @@ def create_app(worker):
 
 
 def serve(make_engine=None, host="127.0.0.1", port=11500, open_browser=False,
-          catalog=None, open_model=None):
+          catalog=None, open_model=None, default_context=None):
     import uvicorn
-    worker = Worker(make_engine, catalog=catalog, open_model=open_model)
+    worker = Worker(make_engine, catalog=catalog, open_model=open_model, default_context=default_context)
     worker.start()
     if make_engine is not None:
         print("loading...", flush=True)
@@ -650,10 +706,11 @@ def serve(make_engine=None, host="127.0.0.1", port=11500, open_browser=False,
         others = [n for n in avail if n != e.p.name]
         extra = f" (switchable: {', '.join(others)})" if others else ""
         print(f"serving {', '.join(e.p.model_names())} (default {e.p.name}:{e.strategy}, cap {e.p.cap}, "
-              f"path {e.p.path}) on {url}{extra}", flush=True)
+              f"context {e.p.context}, path {e.p.path}) on {url}{extra}", flush=True)
     else:
         names = ", ".join(avail) if avail else "none found (run 'solera pull <model>' or pass '--models-dir')"
-        print(f"wrapper mode on {url} — no model loaded yet (available: {names})", flush=True)
+        ctx_note = f", context {default_context}" if default_context else ""
+        print(f"wrapper mode on {url} — no model loaded yet (available: {names}{ctx_note})", flush=True)
     print(f"baseline web app: {url}/", flush=True)
     if open_browser:
         import webbrowser
@@ -683,6 +740,7 @@ def main(argv, open_browser=False):
     ap.add_argument("--port", type=int, default=11500)
     ap.add_argument("--cap", type=int)
     ap.add_argument("--ram-gb", type=int, help="memory tier from the profile's tiers table (e.g. 10, 8, 6)")
+    ap.add_argument("--context", type=int, help="context limit in tokens, prompt plus reply (default: the profile's)")
     ap.add_argument("--path")
     ap.add_argument("--models-dir", action="append", default=[], metavar="DIR",
                     help="directory containing ready fast/shared model stores to expose for switching (repeatable)")
@@ -690,9 +748,14 @@ def main(argv, open_browser=False):
                     help="start immediately without preloading a model; load on selection in the browser or API")
     from solera import storage
     from solera.chat import open_engine
-    from solera.profile import resolve, split_name
+    from solera.profile import resolve, split_name, validate_context
     storage.add_args(ap)
     a = ap.parse_args(argv)
+    if a.context is not None:
+        try:
+            validate_context(a.context)
+        except ValueError as err:
+            ap.error(str(err))
 
     models_dirs = list(a.models_dir)
     if a.store_dir:
@@ -706,7 +769,7 @@ def main(argv, open_browser=False):
     initial_base = None
     if initial_model is not None:
         initial_base, _ = split_name(initial_model)
-        p0 = resolve(initial_model, cap=a.cap, path=a.path, ram_gb=a.ram_gb)
+        p0 = resolve(initial_model, cap=a.cap, path=a.path, ram_gb=a.ram_gb, context=a.context)
         initial_store = storage.ensure(p0, a.storage, a.src, a.store_dir, a.side)
         overrides[initial_base] = initial_store
         models_dirs.append(str(Path(initial_store).expanduser().parent))
@@ -714,19 +777,22 @@ def main(argv, open_browser=False):
 
     catalog = storage.discover_stores(models_dirs=models_dirs, storage=a.storage, overrides=overrides)
 
-    def _open_model(name, strategy=None, ram_gb=None):
+    def _open_model(name, strategy=None, ram_gb=None, context=None):
         entry = catalog.get(name)
         if entry is None:
             raise ValueError(f"model {name!r} is not installed locally")
         cap = a.cap if (a.cap is not None and name == initial_base) else None
         use_ram = ram_gb if ram_gb is not None else (a.ram_gb if a.ram_gb in entry["tiers"] else None)
-        return open_engine(name, cap=cap, path=a.path, strategy=strategy, ram_gb=use_ram, store=entry["store"])
+        use_ctx = context if context is not None else a.context
+        return open_engine(name, cap=cap, path=a.path, strategy=strategy, ram_gb=use_ram,
+                           store=entry["store"], context=use_ctx)
 
     make_eng = (
-        (lambda: open_engine(initial_model, a.cap, a.path, ram_gb=a.ram_gb, store=initial_store))
+        (lambda: open_engine(initial_model, a.cap, a.path, ram_gb=a.ram_gb, store=initial_store, context=a.context))
         if initial_model is not None else None
     )
-    serve(make_eng, a.host, a.port, open_browser=open_browser, catalog=catalog, open_model=_open_model)
+    serve(make_eng, a.host, a.port, open_browser=open_browser, catalog=catalog,
+          open_model=_open_model, default_context=a.context)
 
 
 def app_main(argv):

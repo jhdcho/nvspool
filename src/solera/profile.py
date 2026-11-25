@@ -126,9 +126,17 @@ def _default_ram_for_host(host_ram_tiers, fallback_ram, host_gb=None):
     return chosen
 
 
-def resolve(model, cap=None, path=None, strategy=None, profiles=PROFILES, ram_gb=None, host_gb=None):
+def validate_context(value):
+    """Validate a context limit in tokens (positive integer; rejects booleans)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"context must be a positive integer number of tokens, got {value!r}")
+    return int(value)
+
+
+def resolve(model, cap=None, path=None, strategy=None, profiles=PROFILES, ram_gb=None, host_gb=None, context=None):
     """cap (CLI --cap) beats ram_gb (CLI --ram-gb), which beats the profile's cap, then its
-    host-RAM tier (if configured) or ram_gb; the tier table is the profile's `tiers` or TIER_CAP."""
+    host-RAM tier (if configured) or ram_gb; the tier table is the profile's `tiers` or TIER_CAP.
+    context (CLI --context) replaces the profile's context limit in tokens."""
     name, tag = split_name(model)
     table = tomllib.loads(Path(profiles).read_text())
     if name not in table:
@@ -164,5 +172,7 @@ def resolve(model, cap=None, path=None, strategy=None, profiles=PROFILES, ram_gb
         known["packed"] = model_dir(known["packed"])
     if "model_types" in known:
         known["model_types"] = tuple(known["model_types"])
+    if context is not None:
+        known["context"] = validate_context(context)
     return Profile(name=name, strategy=s, cap=cap, path=p, extra=t, ram_gb=ram, tiers=tiers,
                    strategies=strategies, **known)
