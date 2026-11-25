@@ -193,7 +193,14 @@ def main():
     assert "chatEpoch" in BASELINE_HTML
     assert "/v1/chat/completions" in BASELINE_HTML and "/v1/models" in BASELINE_HTML and "/stats" in BASELINE_HTML
     assert "/v1/models/load" in BASELINE_HTML and "/v1/models/unload" in BASELINE_HTML
-    assert "optgroup" in BASELINE_HTML
+    assert "optgroup" in BASELINE_HTML and "autoScroll" in BASELINE_HTML and "isNearBottom" in BASELINE_HTML
+    from solera.core import _alt_prefix, _resolve_compat
+    assert _alt_prefix("language_model.model.layers.0.mlp") == "model.language_model.layers.0.mlp"
+    assert _alt_prefix("model.language_model.layers.0.experts") == "language_model.model.layers.0.experts"
+    assert _alt_prefix("language_model.lm_head") == "lm_head"
+    fake_032 = type("M", (), {"model": type("IM", (), {"language_model": type("TM", (), {"layers": [type("L", (), {"mlp": "ok"})()]})()})()})()
+    obj, resolved = _resolve_compat(fake_032, "language_model.model.layers.0.mlp")
+    assert obj == "ok" and resolved == "model.language_model.layers.0.mlp"
 
     # 10. Server rejects max_tokens=0, negative max_tokens, and boolean numeric fields with HTTP 400.
     class FakeProfile:

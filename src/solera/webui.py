@@ -106,6 +106,19 @@ let switching = false;
 let loadedModelName = null;
 let canSwitch = false;
 let chatEpoch = 0;
+let autoScroll = true;
+
+function isNearBottom() {
+  return (chat.scrollHeight - chat.scrollTop - chat.clientHeight) < 40;
+}
+
+chat.addEventListener("scroll", () => {
+  autoScroll = isNearBottom();
+});
+
+function scrollToBottom(force = false) {
+  if (force || autoScroll) chat.scrollTop = chat.scrollHeight;
+}
 
 function baseName(id) {
   return (id || "").split(":")[0];
@@ -207,13 +220,13 @@ async function refreshMeta() {
   } catch {}
 }
 
-function appendBubble(role, text) {
+function appendBubble(role, text, forceScroll = false) {
   if (empty) empty.hidden = true;
   const el = document.createElement("div");
   el.className = "msg " + role;
   el.textContent = text;
   chat.appendChild(el);
-  chat.scrollTop = chat.scrollHeight;
+  scrollToBottom(forceScroll);
   return el;
 }
 
@@ -284,9 +297,10 @@ form.addEventListener("submit", async (e) => {
   if (!text || controller || switching || !modelSel.value) return;
   input.value = "";
   const epoch = chatEpoch;
+  autoScroll = true;
   messages.push({ role: "user", content: text });
-  appendBubble("user", text);
-  const replyEl = appendBubble("assistant", "…");
+  appendBubble("user", text, true);
+  const replyEl = appendBubble("assistant", "…", true);
   let replyText = "";
   const ctrl = new AbortController();
   controller = ctrl;
@@ -319,7 +333,7 @@ form.addEventListener("submit", async (e) => {
         if (delta && epoch === chatEpoch) {
           replyText += delta;
           replyEl.textContent = replyText;
-          chat.scrollTop = chat.scrollHeight;
+          scrollToBottom();
         }
       }
     }
