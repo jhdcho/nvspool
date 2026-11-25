@@ -9,10 +9,13 @@ to sibling models on disk), or omit the model / pass --lazy to open immediately 
 RAM and load whichever model the user picks in the browser or via the API.
 
 Endpoints:
-  POST /v1/chat/completions   (streaming & non-streaming, tools, auto-swaps model if needed)
+  POST /v1/chat/completions   (streaming & non-streaming, tools, reasoning, optional web search)
   GET  /v1/models             (all locally ready model:strategy entries)
   POST /v1/models/load        (explicitly load or switch model / strategy)
   POST /v1/models/unload      (unload active model back to 0 GB MLX RAM)
+  POST /v1/files/extract      (100%-offline local file text extraction; never persisted)
+  GET  /v1/web/config         (opt-in web search status; never exposes API keys)
+  POST /v1/web/config         (configure or disable opt-in BYO web search)
   GET  /stats                 (live RAM, tok/s, active/loading model, available models)
   GET  /                      (100%-offline baseline web chat UI)
 
@@ -43,7 +46,10 @@ class Job:
         self.queued = time.time()
 
     def emit(self, item):
-        self.loop.call_soon_threadsafe(self.events.put_nowait, item)
+        try:
+            self.loop.call_soon_threadsafe(self.events.put_nowait, item)
+        except RuntimeError:
+            pass
 
 
 def _idle_status(started):
@@ -160,13 +166,49 @@ class Worker(threading.Thread):
                 else:
                     args = dict(job.args)
                     target = args.pop("_target_model", None)
+                    use_web = bool(args.pop("_web", False))
+                    web_mode = args.pop("_web_mode", "quick")
+                    web_config = args.pop("_web_config", None)
                     if target and (self.engine is None or self.engine.p.name != target):
                         self._load_model(target, strategy=args.get("strategy"))
                     if self.engine is None:
                         raise ValueError("no model loaded; select a model first")
                     args["on_text"] = lambda t: job.emit(("text", t))
+                    args["on_reasoning"] = lambda t: job.emit(("reasoning", t))
                     args["stop"] = job.cancel.is_set
-                    job.emit(("result", self.engine.complete(**args)))
+                    if use_web:
+                        from solera.web import WebResearchPipeline, load_config
+                        cfg = web_config if web_config is not None else load_config()
+                        pipeline = WebResearchPipeline(self.engine.complete)
+                        res = pipeline.run(
+                            args["messages"], cfg,
+                            mode=web_mode,
+                            strategy=args.get("strategy"),
+                            max_tokens=args.get("max_tokens"),
+                            temperature=args.get("temperature", 0.0),
+                            top_p=args.get("top_p", 1.0),
+                            seed=args.get("seed", 0),
+                            thinking=args.get("thinking"),
+                            reasoning_effort=args.get("reasoning_effort"),
+                            stop_strings=args.get("stop_strings"),
+                            on_text=args["on_text"],
+                            on_reasoning=args["on_reasoning"],
+                            on_status=lambda s: job.emit(("status", s)),
+                            on_sources=lambda s: job.emit(("sources", s)),
+                            stop=args["stop"],
+                        )
+                        job.emit(("result", {
+                            "content": res.content,
+                            "reasoning": res.reasoning,
+                            "tool_texts": [],
+                            "finish_reason": res.finish_reason,
+                            "usage": res.usage,
+                            "stats": res.stats or {"model": f"{self.engine.p.name}:{self.engine.strategy}"},
+                            "sources": [s.to_dict() for s in res.sources],
+                            "queries": res.queries,
+                        }))
+                    else:
+                        job.emit(("result", self.engine.complete(**args)))
             except Exception as e:
                 job.emit(("error", e))
             finally:
@@ -351,6 +393,49 @@ def create_app(worker):
             return _error(500, str(failure), "server_error")
         return result
 
+    @app.post("/v1/files/extract")
+    async def extract_file(request: Request):
+        try:
+            body = await request.json()
+        except Exception:
+            return _error(400, "body is not JSON")
+        filename = body.get("filename")
+        content_b64 = body.get("content_base64")
+        if not isinstance(filename, str) or not filename.strip():
+            return _error(400, "filename must be a non-empty string")
+        if not isinstance(content_b64, str) or not content_b64.strip():
+            return _error(400, "content_base64 must be a non-empty string")
+        max_chars = body.get("max_chars")
+        if max_chars is not None and (isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0):
+            return _error(400, "max_chars must be a positive integer")
+        from solera.files import DEFAULT_MAX_CHARS, extract_base64
+        try:
+            return await asyncio.to_thread(
+                extract_base64, filename, content_b64, max_chars=max_chars or DEFAULT_MAX_CHARS
+            )
+        except ValueError as err:
+            return _error(400, str(err))
+
+    @app.get("/v1/web/config")
+    def get_web_config():
+        from solera.web import public_config
+        return public_config()
+
+    @app.post("/v1/web/config")
+    async def set_web_config(request: Request):
+        try:
+            body = await request.json()
+        except Exception:
+            return _error(400, "body is not JSON")
+        if not isinstance(body, dict):
+            return _error(400, "body must be a JSON object")
+        from solera.web import public_config, save_config
+        try:
+            cfg = save_config(body.get("provider"), body.get("api_key"), body.get("searxng_url"))
+        except ValueError as err:
+            return _error(400, str(err))
+        return public_config(cfg)
+
     @app.get("/", response_class=HTMLResponse)
     def index():
         from solera.webui import BASELINE_HTML
@@ -404,6 +489,28 @@ def create_app(worker):
         except ValueError as err:
             return _error(400, str(err))
 
+        thinking = body.get("thinking")
+        if thinking is not None and not isinstance(thinking, bool):
+            return _error(400, "thinking must be a boolean")
+        reasoning_effort = body.get("reasoning_effort")
+        if reasoning_effort is not None:
+            valid_efforts = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+            if not isinstance(reasoning_effort, str) or reasoning_effort.strip().lower() not in valid_efforts:
+                return _error(400, f"reasoning_effort must be one of {', '.join(valid_efforts)}")
+            reasoning_effort = reasoning_effort.strip().lower()
+        use_web = body.get("web", False)
+        if not isinstance(use_web, bool):
+            return _error(400, "web must be a boolean")
+        web_mode = body.get("web_mode", "quick")
+        if web_mode not in ("quick", "deep"):
+            return _error(400, "web_mode must be 'quick' or 'deep'")
+        web_config = None
+        if use_web:
+            from solera.web import load_config
+            web_config = load_config()
+            if not web_config.configured:
+                return _error(400, "web search is not configured; set SOLERA_WEB_PROVIDER or configure it in Web Setup")
+
         def _num(val, cast, default=None):
             if val is None:
                 return default
@@ -425,9 +532,11 @@ def create_app(worker):
             return _error(400, "stop must be a string or a list of strings")
         default_strat = e.p.strategy if (e is not None and e.p.name == name) else info["default_strategy"]
         strat = tag or default_strat              # no tag: the profile default, not the last request's
-        args = {"_target_model": name, "messages": messages, "tools": tools, "strategy": strat,
+        args = {"_target_model": name, "_web": use_web, "_web_mode": web_mode, "_web_config": web_config,
+                "messages": messages, "tools": tools, "strategy": strat,
                 "max_tokens": max_tokens, "temperature": temperature, "top_p": top_p,
-                "seed": seed, "stop_strings": stop}
+                "seed": seed, "stop_strings": stop,
+                "thinking": thinking, "reasoning_effort": reasoning_effort}
         job = Job("chat", args, asyncio.get_running_loop())
         worker.submit(job)
         model = f"{name}:{strat}"
@@ -450,19 +559,28 @@ def create_app(worker):
                               "invalid_request_error" if isinstance(failure, ValueError) else "server_error")
             calls = _tool_calls(engine(), result["tool_texts"], tools, False)
             msg = {"role": "assistant", "content": result["content"] or (None if calls else "")}
+            if result.get("reasoning"):
+                msg["reasoning_content"] = result["reasoning"]
             if calls:
                 msg["tool_calls"] = calls
-            return {"id": cid, "object": "chat.completion", "created": created, "model": result["stats"]["model"],
-                    "choices": [{"index": 0, "message": msg, "finish_reason": result["finish_reason"]}],
-                    "usage": result["usage"]}
+            out = {"id": cid, "object": "chat.completion", "created": created, "model": result["stats"]["model"],
+                   "choices": [{"index": 0, "message": msg, "finish_reason": result["finish_reason"]}],
+                   "usage": result["usage"]}
+            if result.get("sources"):
+                out["solera_sources"] = result["sources"]
+            if result.get("queries"):
+                out["solera_queries"] = result["queries"]
+            return out
 
         include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
 
-        def chunk(delta, finish=None, usage=None, choices=True):
+        def chunk(delta, finish=None, usage=None, choices=True, extra=None):
             d = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
                  "choices": [{"index": 0, "delta": delta, "finish_reason": finish}] if choices else []}
             if usage is not None:
                 d["usage"] = usage
+            if extra:
+                d.update(extra)
             return f"data: {json.dumps(d, ensure_ascii=False)}\n\n"
 
         async def events():
@@ -479,6 +597,12 @@ def create_app(worker):
                         break
                     if item[0] == "text":
                         yield chunk({"content": item[1]})
+                    elif item[0] == "reasoning":
+                        yield chunk({"reasoning_content": item[1]})
+                    elif item[0] == "status":
+                        yield chunk({}, extra={"solera_status": item[1]})
+                    elif item[0] == "sources":
+                        yield chunk({}, extra={"solera_sources": item[1]})
                     elif item[0] == "error":
                         err = {"error": {"message": str(item[1]), "type": "server_error"}}
                         yield f"data: {json.dumps(err)}\n\n"
