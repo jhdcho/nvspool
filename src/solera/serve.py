@@ -542,6 +542,15 @@ def create_app(worker):
         model = f"{name}:{strat}"
         cid, created = f"chatcmpl-{uuid.uuid4().hex[:24]}", int(time.time())
 
+        def _turn_stats(r):
+            st = r.get("stats") or {}
+            keys = ("model", "prefill_tok_s", "decode_tok_s", "prefilled_tokens",
+                    "reused_tokens", "completion_tokens", "prefill_seconds")
+            out_st = {k: st[k] for k in keys if k in st and st[k] is not None}
+            if "model" not in out_st:
+                out_st["model"] = model
+            return out_st
+
         if not body.get("stream"):
             content, result, failure = [], None, None
             while True:
@@ -565,7 +574,7 @@ def create_app(worker):
                 msg["tool_calls"] = calls
             out = {"id": cid, "object": "chat.completion", "created": created, "model": result["stats"]["model"],
                    "choices": [{"index": 0, "message": msg, "finish_reason": result["finish_reason"]}],
-                   "usage": result["usage"]}
+                   "usage": result["usage"], "solera_stats": _turn_stats(result)}
             if result.get("sources"):
                 out["solera_sources"] = result["sources"]
             if result.get("queries"):
@@ -611,7 +620,7 @@ def create_app(worker):
                         calls = _tool_calls(engine(), r["tool_texts"], tools, True)
                         if calls:
                             yield chunk({"tool_calls": calls})
-                        yield chunk({}, r["finish_reason"])
+                        yield chunk({}, r["finish_reason"], extra={"solera_stats": _turn_stats(r)})
                         if include_usage:
                             yield chunk(None, usage=r["usage"], choices=False)
                 yield "data: [DONE]\n\n"

@@ -298,7 +298,9 @@ def _test_web_and_server():
                     return {"ids": [1], "raw_text": answer, "content": answer, "reasoning": reasoning,
                             "tool_texts": [], "finish_reason": "stop",
                             "usage": {"prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16},
-                            "stats": {"model": "qwen36-35b:top4"}}
+                            "stats": {"model": "qwen36-35b:top4", "prefill_tok_s": 320.5,
+                                      "decode_tok_s": 18.4, "prefilled_tokens": 10, "reused_tokens": 0,
+                                      "completion_tokens": 6, "prefill_seconds": 0.03}}
 
                 def close(self):
                     pass
@@ -381,11 +383,12 @@ def _test_web_and_server():
                     sse = asyncio.run(_run_stream())
                     assert '"solera_status"' in sse, sse
                     assert '"solera_sources"' in sse and "example.org" in sse, sse
+                    assert '"solera_stats"' in sse and "320.5" in sse and "18.4" in sse, sse
                     assert '"reasoning_content": "Checking the facts carefully."' in sse, sse
                     assert "MLX runs natively on Apple Silicon [1]." in sse, sse
                     assert "data: [DONE]" in sse, sse
 
-                    # Non-streaming web response returns solera_sources + solera_queries + reasoning_content
+                    # Non-streaming web response returns solera_sources + solera_queries + solera_stats + reasoning_content
                     ns = asyncio.run(routes[("POST", "/v1/chat/completions")](FakeReq({
                         "model": "qwen36-35b",
                         "messages": [{"role": "user", "content": "What is MLX on Apple Silicon?"}],
@@ -395,6 +398,7 @@ def _test_web_and_server():
                     assert ns["choices"][0]["message"]["reasoning_content"] == "Checking the facts carefully."
                     assert ns["solera_sources"][0]["url"] == "https://example.org/mlx"
                     assert ns["solera_queries"] == ["mlx apple silicon release"]
+                    assert ns["solera_stats"]["prefill_tok_s"] == 320.5 and ns["solera_stats"]["decode_tok_s"] == 18.4
             finally:
                 w.submit(None)
                 w.join(timeout=2)
@@ -410,8 +414,9 @@ def _test_webui_invariants():
     assert "http://" not in BASELINE_HTML and "https://" not in BASELINE_HTML
     for needle in (
         "/v1/files/extract", "/v1/web/config", "reasoning_content",
-        "solera_status", "solera_sources", "webDialog", "thinkBtn", "attachBtn",
+        "solera_status", "solera_sources", "solera_stats", "webDialog", "thinkBtn", "attachBtn",
         "thinkAutoScroll", "chatHistory", "localStorage", "historyList", "bar-right",
+        "Prefill:", "Decode:",
     ):
         assert needle in BASELINE_HTML, f"missing {needle!r} in BASELINE_HTML"
     # Switching models must retain chat context rather than calling resetConversation()

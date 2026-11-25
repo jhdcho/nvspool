@@ -144,6 +144,10 @@ BASELINE_HTML = """<!doctype html>
   .sources {
     display: flex; flex-wrap: wrap; gap: 6px; padding-top: 6px; border-top: 1px solid var(--border);
   }
+  .msg-stats {
+    font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+    padding-top: 4px; border-top: 1px solid var(--border); opacity: 0.88;
+  }
   .source-pill {
     display: inline-flex; align-items: center; height: 24px; line-height: 1;
     font-size: 12px; color: var(--accent); background: var(--bg); border: 1px solid var(--border);
@@ -595,6 +599,34 @@ function renderHistoryList() {
   }
 }
 
+function formatTurnStats(st) {
+  if (!st || typeof st !== "object") return "";
+  const parts = [];
+  if (typeof st.prefill_tok_s === "number" && st.prefill_tok_s > 0) {
+    parts.push("Prefill: " + st.prefill_tok_s.toFixed(1) + " tok/s");
+  } else if (st.prefilled_tokens === 0 && typeof st.reused_tokens === "number" && st.reused_tokens > 0) {
+    parts.push("Prefill: cached");
+  }
+  if (typeof st.decode_tok_s === "number" && st.decode_tok_s > 0) {
+    parts.push("Decode: " + st.decode_tok_s.toFixed(1) + " tok/s");
+  }
+  if (typeof st.completion_tokens === "number" && st.completion_tokens > 0) {
+    parts.push(st.completion_tokens + " tok");
+  }
+  if (st.model) parts.push(st.model);
+  return parts.join(" · ");
+}
+
+function renderTurnStatsInto(el, st) {
+  const txt = formatTurnStats(st);
+  if (!txt) {
+    el.hidden = true;
+    return;
+  }
+  el.textContent = txt;
+  el.hidden = false;
+}
+
 function renderSourcesInto(container, sources) {
   container.innerHTML = "";
   if (!Array.isArray(sources) || !sources.length) {
@@ -647,6 +679,7 @@ function openChatById(id) {
       }
       ui.bodyEl.textContent = ent.content || "";
       renderSourcesInto(ui.sourcesEl, ent.sources || []);
+      renderTurnStatsInto(ui.statsEl, ent.stats || null);
     }
   }
   autoScroll = true;
@@ -874,15 +907,19 @@ function createAssistantBubble(forceScroll = true) {
   const sourcesEl = document.createElement("div");
   sourcesEl.className = "sources";
   sourcesEl.hidden = true;
+  const statsEl = document.createElement("div");
+  statsEl.className = "msg-stats";
+  statsEl.hidden = true;
   el.appendChild(statusEl);
   el.appendChild(thinkDetails);
   el.appendChild(bodyEl);
   el.appendChild(sourcesEl);
+  el.appendChild(statsEl);
   chat.appendChild(el);
   if (forceScroll) scrollToBottom(true);
 
   const ui = {
-    el, statusEl, thinkDetails, thinkSummary, thinkBody, bodyEl, sourcesEl,
+    el, statusEl, thinkDetails, thinkSummary, thinkBody, bodyEl, sourcesEl, statsEl,
     thinkAutoScroll: true,
   };
   thinkBody.addEventListener("scroll", () => {
@@ -1135,6 +1172,7 @@ form.addEventListener("submit", async (e) => {
   let replyText = "";
   let reasoningText = "";
   let turnSources = [];
+  let turnStats = null;
   const ctrl = new AbortController();
   controller = ctrl;
   updateControls();
@@ -1185,6 +1223,11 @@ form.addEventListener("submit", async (e) => {
           renderSourcesInto(ui.sourcesEl, turnSources);
           scrollToBottom();
         }
+        if (obj.solera_stats && epoch === chatEpoch) {
+          turnStats = obj.solera_stats;
+          renderTurnStatsInto(ui.statsEl, turnStats);
+          scrollToBottom();
+        }
         const d = obj.choices?.[0]?.delta;
         if (d && d.reasoning_content && epoch === chatEpoch) {
           reasoningText += d.reasoning_content;
@@ -1212,7 +1255,7 @@ form.addEventListener("submit", async (e) => {
       ui.statusEl.hidden = true;
       if (!replyText && !reasoningText) ui.bodyEl.textContent = "";
       messages.push({ role: "assistant", content: replyText });
-      entries.push({ kind: "assistant", content: replyText, reasoning: reasoningText, sources: turnSources });
+      entries.push({ kind: "assistant", content: replyText, reasoning: reasoningText, sources: turnSources, stats: turnStats });
       saveActiveChat();
     }
   } catch (err) {
@@ -1223,7 +1266,7 @@ form.addEventListener("submit", async (e) => {
     } else if (replyText || reasoningText) {
       if (reasoningText) ui.thinkSummary.textContent = "Thought";
       messages.push({ role: "assistant", content: replyText });
-      entries.push({ kind: "assistant", content: replyText, reasoning: reasoningText, sources: turnSources });
+      entries.push({ kind: "assistant", content: replyText, reasoning: reasoningText, sources: turnSources, stats: turnStats });
       saveActiveChat();
     }
   } finally {
