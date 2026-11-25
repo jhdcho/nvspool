@@ -23,11 +23,35 @@ from solera.profile import expand_cap
 from solera.store import ExpertStore
 
 
+def _alt_prefix(prefix):
+    """Translate between mlx-lm 0.31 (language_model.model.*) and 0.32+ (model.language_model.*)."""
+    if prefix.startswith("language_model.model."):
+        return "model.language_model." + prefix[len("language_model.model."):]
+    if prefix.startswith("model.language_model."):
+        return "language_model.model." + prefix[len("model.language_model."):]
+    if prefix == "language_model.lm_head":
+        return "lm_head"
+    if prefix == "lm_head":
+        return "language_model.lm_head"
+    return None
+
+
 def _resolve(root, dotted):
     obj = root
     for part in dotted.split("."):
         obj = obj[int(part)] if part.isdigit() else getattr(obj, part)
     return obj
+
+
+def _resolve_compat(root, dotted):
+    """Resolve a module path, falling back across the mlx-lm 0.31 <-> 0.32+ layout rename."""
+    try:
+        return _resolve(root, dotted), dotted
+    except AttributeError:
+        alt = _alt_prefix(dotted)
+        if alt is None:
+            raise
+        return _resolve(root, alt), alt
 
 
 def _visit_order(man):
@@ -115,8 +139,7 @@ class Runtime:
         self.blocks = {}
         self._split = {}
         for meta in self.man["moe_layers"]:
-            prefix = meta["prefix"]
-            block = _resolve(model, prefix)
+            block, prefix = _resolve_compat(model, meta["prefix"])
             stock = getattr(block, meta["attr"])
             pooled = PooledSwitchGLU(
                 stock, meta,
@@ -145,6 +168,9 @@ class Runtime:
             def predicate(p, m):
                 if p in quant:
                     return quant[p]
+                alt = _alt_prefix(p)
+                if alt is not None and alt in quant:
+                    return quant[alt]
                 if not hasattr(m, "to_quantized"):
                     return False
                 return f"{p}.scales" in weights

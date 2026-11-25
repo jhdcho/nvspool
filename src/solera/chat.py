@@ -95,12 +95,74 @@ def split_tool_blocks(text, start, end, final=False):
     return "".join(visible), calls, False
 
 
-# Reasoning blocks some chat templates leave for the model to write. Gemma 4 adds the empty
-# thought block itself on normal turns but not after a tool result, so the model writes
-# `<|channel>thought\n<channel|>` into the reply. Hidden from the reply text like tool blocks
-# (raw_text keeps them; the template strips them from history).
-HIDDEN_BLOCKS = (("<|channel>", "<channel|>"), ("<|content_thinking|>", "<|end_message|>"))
+# Reasoning blocks emitted by supported model families:
+# - Qwen3.6 / GLM-4.7-Flash: `<think>...</think>` (opening `<think>` is often in the prompt)
+# - Gemma 4: `<|channel>thought\n...<channel|>`
+# - Inkling 2 Mini: `<|content_thinking|>...<|end_message|>`
+# Kept separate from visible reply text (and exposed via `reasoning` / `on_reasoning` when enabled).
+HIDDEN_BLOCKS = (
+    ("<think>", "</think>"),
+    ("<|channel>", "<channel|>"),
+    ("<|content_thinking|>", "<|end_message|>"),
+)
 STRIP_MARKERS = ("<|message_model|>", "<|content_text|>", "<|end_message|>")
+
+
+def extract_reasoning_blocks(text, start, end, final=False):
+    """-> (visible text, list of reasoning chunks, an unfinished block is open).
+
+    Unlike tool calls, an open reasoning block streams its growing text immediately while holding
+    back any trailing partial `end` marker so closing tags never flicker into reasoning_content.
+    """
+    visible, thoughts, i = [], [], 0
+    while True:
+        j = text.find(start, i)
+        if j < 0:
+            break
+        visible.append(text[i:j])
+        k = text.find(end, j + len(start))
+        if k < 0:
+            body = text[j + len(start):]
+            if not final:
+                hold = 0
+                for n in range(min(len(end) - 1, len(body)), 0, -1):
+                    if end.startswith(body[-n:]):
+                        hold = n
+                        break
+                if hold:
+                    body = body[:-hold]
+            if start == "<|channel>":
+                if body.startswith("thought\n"):
+                    body = body[len("thought\n"):]
+                elif body.startswith("thought\r\n"):
+                    body = body[len("thought\r\n"):]
+                elif not final and "thought\n".startswith(body):
+                    body = ""
+                elif final and body.strip() == "thought":
+                    body = ""
+            if body:
+                thoughts.append(body)
+            return "".join(visible), thoughts, True
+        body = text[j + len(start):k]
+        if start == "<|channel>":
+            if body.startswith("thought\n"):
+                body = body[len("thought\n"):]
+            elif body.startswith("thought\r\n"):
+                body = body[len("thought\r\n"):]
+            elif body.strip() == "thought":
+                body = ""
+        if body:
+            thoughts.append(body)
+        i = k + len(end)
+    tail = text[i:]
+    hold = 0
+    if not final:
+        for n in range(min(len(start) - 1, len(tail)), 0, -1):
+            if start.startswith(tail[-n:]):
+                hold = n
+                break
+    visible.append(tail[:len(tail) - hold])
+    return "".join(visible), thoughts, False
 
 
 def strip_markers(text, markers, final=False):
@@ -186,7 +248,9 @@ class Engine:
     def _text_setup(self):
         """Reply-text handling from the tokenizer: hidden blocks, markers, tool-call format."""
         vocab = self.tok.get_vocab()
-        self.hidden = [(a, b) for a, b in HIDDEN_BLOCKS if a in vocab and b in vocab]
+        tmpl = getattr(self.tok, "chat_template", "") or ""
+        self.hidden = [(a, b) for a, b in HIDDEN_BLOCKS
+                       if (a in vocab and b in vocab) or (a in tmpl and b in tmpl)]
         self.strip_markers = [m for m in STRIP_MARKERS if m in vocab]
         self.tool_start = getattr(self.tok, "tool_call_start", None)
         self.tool_end = getattr(self.tok, "tool_call_end", None)
@@ -208,27 +272,61 @@ class Engine:
             self.rt._init_prefetch(k)
         self.strategy = s
 
-    def render(self, messages, tools=None):
+    def _resolve_thinking(self, thinking=None, reasoning_effort=None):
+        eff = reasoning_effort.strip().lower() if isinstance(reasoning_effort, str) and reasoning_effort.strip() else None
+        if thinking is None:
+            think = (eff != "none") if eff is not None else bool(self.p.thinking)
+        else:
+            think = bool(thinking)
+        return think, eff
+
+    def _prompt_open_think(self, ids, think):
+        """Detect when the generation prompt itself opened a reasoning tag (e.g. Qwen3.6/GLM `<think>`)."""
+        if not think or not ids or not self.hidden:
+            return None
+        decode = getattr(self.tok, "decode", None)
+        if decode is None:
+            return None
+        try:
+            tail = decode(ids[-8:])
+        except Exception:
+            return None
+        for hs, he in self.hidden:
+            idx = tail.rfind(hs)
+            if idx >= 0 and he not in tail[idx + len(hs):]:
+                return hs
+        return None
+
+    def render(self, messages, tools=None, thinking=None, reasoning_effort=None):
         msgs = normalize_messages(messages)
+        think, eff = self._resolve_thinking(thinking, reasoning_effort)
         kw = {"tools": tools} if tools else {}
         tmpl = getattr(self.tok, "chat_template", "") or ""
-        if not self.p.thinking and "reasoning_effort" in tmpl:
-            kw["reasoning_effort"] = "none"
+        if "reasoning_effort" in tmpl:
+            if not think:
+                kw["reasoning_effort"] = "none"
+            elif eff is not None:
+                kw["reasoning_effort"] = eff
+            else:
+                kw["reasoning_effort"] = "medium"
         full = list(self.tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True,
-                                                 enable_thinking=self.p.thinking, **kw))
+                                                 enable_thinking=think, **kw))
         try:
             body = list(self.tok.apply_chat_template(msgs, add_generation_prompt=False, tokenize=True,
-                                                     enable_thinking=self.p.thinking, **kw))
+                                                     enable_thinking=think, **kw))
         except Exception:
             body = []
         snap = len(body) if 0 < len(body) < len(full) and full[:len(body)] == body else None
         return full, snap
 
     def complete(self, messages, tools=None, strategy=None, max_tokens=None, temperature=0.0,
-                 top_p=1.0, seed=0, on_text=None, stop=None, stop_strings=None):
+                 top_p=1.0, seed=0, on_text=None, on_reasoning=None, stop=None, stop_strings=None,
+                 thinking=None, reasoning_effort=None):
         if strategy and strategy != self.strategy:
             self.set_strategy(strategy)
-        ids, snap = self.render(messages, tools)
+        think, eff = self._resolve_thinking(thinking, reasoning_effort)
+        ids, snap = self.render(messages, tools, thinking=think, reasoning_effort=eff)
+        open_think = self._prompt_open_think(ids, think)
         room = self.p.context - len(ids)
         if room <= 0:
             raise ValueError(f"prompt is {len(ids)} tokens; the context limit is {self.p.context}")
@@ -240,7 +338,7 @@ class Engine:
         detok = self.tok.detokenizer
         detok.reset()
         start, end = self.tool_start, self.tool_end
-        state = {"sent": "", "hit_stop": False}
+        state = {"sent": "", "sent_reasoning": "", "hit_stop": False}
 
         def text_now(final=False):
             t = detok.text
@@ -259,19 +357,27 @@ class Engine:
             if self.inkling_tools:
                 shown = drop_tool_headers(shown, final=fin)
             vis, calls, open_ = split_tool_blocks(shown, start, end, final=fin) if start else (shown, [], False)
+            if open_think and not vis.startswith(open_think):
+                vis = open_think + vis
+            thoughts = []
             for hs, he in self.hidden:
-                kept, _, unfinished = split_tool_blocks(vis, hs, he)
-                # a reasoning block cut off by the token limit or a stop stays hidden (unlike an
-                # unfinished tool call, which is given back as text)
-                vis = kept if (unfinished or not fin) else split_tool_blocks(vis, hs, he, final=True)[0]
+                vis, chunks, _ = extract_reasoning_blocks(vis, hs, he, final=fin)
+                if chunks:
+                    thoughts.extend(chunks)
             vis = strip_markers(vis, self.strip_markers, final=fin)
-            return vis, calls, open_, t
+            reasoning = "".join(thoughts)
+            if reasoning:
+                vis = vis.lstrip("\r\n")
+            return vis, reasoning, calls, open_, t
 
         def on_token(out):
             detok.add_token(out[-1])
-            if on_text or stop_strings:            # stop strings are checked on every token
-                vis = text_now()[0]
-                if on_text and len(vis) > len(state["sent"]):
+            if on_text or on_reasoning or stop_strings:   # stop strings are checked on every token
+                vis, reasoning, _, _, _ = text_now()
+                if on_reasoning and len(reasoning) > len(state["sent_reasoning"]) and reasoning.startswith(state["sent_reasoning"]):
+                    on_reasoning(reasoning[len(state["sent_reasoning"]):])
+                    state["sent_reasoning"] = reasoning
+                if on_text and len(vis) > len(state["sent"]) and vis.startswith(state["sent"]):
                     on_text(vis[len(state["sent"]):])
                     state["sent"] = vis
 
@@ -282,7 +388,9 @@ class Engine:
         out, st = self.session.generate(ids, max_new, sampler=sampler, seed=seed or 0, on_token=on_token,
                                         stop=should_stop, snapshot_at=snap)
         detok.finalize()
-        content, raw_calls, _, raw = text_now(final=True)
+        content, reasoning, raw_calls, _, raw = text_now(final=True)
+        if on_reasoning and len(reasoning) > len(state["sent_reasoning"]) and reasoning.startswith(state["sent_reasoning"]):
+            on_reasoning(reasoning[len(state["sent_reasoning"]):])
         if on_text and len(content) > len(state["sent"]) and content.startswith(state["sent"]):
             on_text(content[len(state["sent"]):])
         stats = self.rt.request_stats()
@@ -298,7 +406,7 @@ class Engine:
         self.last = {
             "model": f"{self.p.name}:{self.strategy}", "strategy": self.strategy, "cap": self.p.cap,
             "path": self.p.path, "finished": time.time(), "finish_reason": finish,
-            "cancelled": bool(stop and stop()),
+            "cancelled": bool(stop and stop()), "thinking": think,
             "prompt_tokens": len(ids), "reused_tokens": st["reused_tokens"], "prefilled_tokens": st["prefilled_tokens"],
             "completion_tokens": len(out), "prefill_seconds": st["prefill_seconds"], "prefill_tok_s": st["prefill_tok_s"],
             "time_to_first_token": st["time_to_first_token"], "decode_tok_s": st["decode_tok_s"],
@@ -309,14 +417,41 @@ class Engine:
             "mx_active_gb": mx.get_active_memory() / 1e9,
             "prefix_cache_gb": (self.session.prefix.nbytes / 1e9) if self.session.prefix is not None else 0.0,
         }
-        return {"ids": out, "raw_text": raw, "content": content, "tool_texts": raw_calls,
-                "finish_reason": finish, "usage": {"prompt_tokens": len(ids), "completion_tokens": len(out),
-                                                   "total_tokens": len(ids) + len(out)},
+        return {"ids": out, "raw_text": raw, "content": content, "reasoning": reasoning,
+                "tool_texts": raw_calls, "finish_reason": finish,
+                "usage": {"prompt_tokens": len(ids), "completion_tokens": len(out),
+                          "total_tokens": len(ids) + len(out)},
                 "stats": self.last}
+
+    def close(self):
+        """Release prefix cache, path-C slot tensors, model weights, and expert store resources."""
+        import gc
+        if getattr(self, "session", None) is not None:
+            self.session.clear_prefix()
+        rt = getattr(self, "rt", None)
+        if rt is not None:
+            for p in getattr(rt, "pooled", {}).values():
+                if hasattr(p, "release"):
+                    p.release()
+            store = getattr(rt, "store", None)
+            if store is not None and hasattr(store, "close"):
+                store.close()
+            if hasattr(rt, "pooled"):
+                rt.pooled.clear()
+            if hasattr(rt, "blocks"):
+                rt.blocks.clear()
+            rt.model = None
+            rt.tokenizer = None
+        self.session = None
+        self.rt = None
+        self.tok = None
+        gc.collect()
+        mx.clear_cache()
 
     def status(self):
         fp = rusage()
-        return {"model": f"{self.p.name}:{self.strategy}", "strategy": self.strategy, "cap": self.p.cap,
+        return {"model": f"{self.p.name}:{self.strategy}", "name": self.p.name, "strategy": self.strategy,
+                "ram_gb": self.p.ram_gb, "cap": self.p.cap,
                 "path": self.p.path, "context": self.p.context, "requests": self.requests,
                 "uptime_s": time.time() - self.started,
                 "phys_footprint_gb": fp["phys_footprint"] / 1e9, "peak_phys_footprint_gb": fp["peak_phys_footprint"] / 1e9,
@@ -327,6 +462,13 @@ class Engine:
 
 def format_stats(s):
     """One block of text for /stats and `ps`."""
+    if not s.get("model"):
+        state = f"loading {s['loading']}" if s.get("loading") else "none loaded"
+        avail = ", ".join(s.get("available_models") or ()) or "none"
+        lines = [f"model ({state})  available: {avail}",
+                 f"memory {s.get('phys_footprint_gb', 0.0):.2f} GB in use (peak {s.get('peak_phys_footprint_gb', 0.0):.2f} GB), "
+                 f"MLX {s.get('mx_active_gb', 0.0):.2f} GB"]
+        return "\n".join(lines)
     lines = [f"model {s['model']}  cap {s['cap']}  path {s['path']}  requests {s.get('requests', '-')}",
              f"memory {s['phys_footprint_gb']:.2f} GB in use (peak {s['peak_phys_footprint_gb']:.2f} GB), "
              f"MLX {s['mx_active_gb']:.2f} GB, pool {s.get('pool_experts', '-')} experts"]
