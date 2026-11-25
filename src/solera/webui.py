@@ -27,6 +27,7 @@ BASELINE_HTML = """<!doctype html>
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body {
     margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
     background: var(--bg); color: var(--fg); display: flex; height: 100vh; overflow: hidden;
@@ -80,6 +81,17 @@ BASELINE_HTML = """<!doctype html>
   }
   .history-item:hover .history-del, .history-item.active .history-del { opacity: 0.8; }
   .history-del:hover { opacity: 1; background: var(--bg); color: var(--danger); }
+  .sidebar-bottom {
+    padding: 10px 12px; border-top: 1px solid var(--border);
+  }
+  .settings-btn {
+    width: 100%; height: 34px; padding: 0 10px; font-size: 13px; font-weight: 500;
+    display: inline-flex; align-items: center; justify-content: space-between; gap: 8px;
+    border-radius: 8px; cursor: pointer; background: var(--bg);
+  }
+  .settings-btn:hover { background: var(--bg3); }
+  .settings-left { display: inline-flex; align-items: center; gap: 7px; }
+  .settings-sub { font-size: 11.5px; color: var(--muted); font-weight: 400; }
 
   /* Main workspace */
   .workspace {
@@ -179,22 +191,44 @@ BASELINE_HTML = """<!doctype html>
   .composer-bar {
     display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
   }
-  .bar-left, .bar-right, .web-group {
+  .bar-left, .bar-right {
     display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
   }
-  .pill-btn, .pill-select {
+  .web-wrap { position: relative; display: inline-flex; align-items: center; }
+  .web-menu {
+    display: none; position: absolute; bottom: 100%; right: 0; padding-bottom: 6px; z-index: 30;
+  }
+  .web-wrap:hover .web-menu, .web-wrap:focus-within .web-menu { display: block; }
+  .web-menu-card {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 12px;
+    padding: 5px; min-width: 210px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .web-opt {
+    border: none; background: transparent; text-align: left; padding: 7px 10px;
+    border-radius: 8px; cursor: pointer; display: flex; flex-direction: column; gap: 2px;
+    width: 100%; color: var(--fg);
+  }
+  .web-opt:hover { background: var(--bg2); }
+  .web-opt.selected { background: var(--accent-soft); color: var(--accent); }
+  .web-opt-top {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12.5px; font-weight: 500;
+  }
+  .web-opt-desc { font-size: 11px; color: var(--muted); }
+  .web-opt.selected .web-opt-desc { color: var(--accent); opacity: 0.85; }
+  .web-opt-sep { height: 1px; background: var(--border); margin: 3px 4px; }
+  .pill-btn {
     height: 30px; line-height: 1; font-size: 12.5px; border-radius: 999px;
     padding: 0 11px; cursor: pointer; white-space: nowrap; flex-shrink: 0;
     display: inline-flex; align-items: center; justify-content: center; gap: 6px;
     color: var(--muted);
   }
-  .pill-select { padding: 0 8px; color: var(--fg); }
   .pill-btn:hover:not(:disabled) { background: var(--bg3); color: var(--fg); }
   .pill-btn.active {
     background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600;
   }
   .pill-btn.active:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent); }
-  .pill-btn.icon-only { width: 30px; padding: 0; font-size: 13px; }
   .action-btn {
     width: 32px; height: 32px; border-radius: 999px; padding: 0; cursor: pointer;
     display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
@@ -237,6 +271,12 @@ BASELINE_HTML = """<!doctype html>
     <button type="button" class="new-chat-btn" id="newChatBtn">+ New chat</button>
   </div>
   <div class="history-list" id="historyList"></div>
+  <div class="sidebar-bottom">
+    <button type="button" class="settings-btn" id="settingsBtn" title="Configure web search provider">
+      <span class="settings-left"><span>⚙</span><span>Settings</span></span>
+      <span class="settings-sub" id="settingsSub">Web: Off</span>
+    </button>
+  </div>
 </aside>
 <div class="workspace">
   <header>
@@ -265,13 +305,24 @@ BASELINE_HTML = """<!doctype html>
           </div>
           <div class="bar-right">
             <button type="button" class="pill-btn" id="thinkBtn" aria-pressed="false" title="Toggle model reasoning / thinking"><span class="state-dot" id="thinkDot" hidden></span><span id="thinkLabel">Think: Off</span></button>
-            <div class="web-group">
-              <button type="button" class="pill-btn" id="webBtn" aria-pressed="false" title="Toggle opt-in web search"><span class="state-dot" id="webDot" hidden></span><span id="webLabel">Web: Setup</span></button>
-              <select id="webMode" class="pill-select" hidden title="Web search depth">
-                <option value="quick">Quick</option>
-                <option value="deep">Deep</option>
-              </select>
-              <button type="button" class="pill-btn icon-only" id="webCfgBtn" title="Web search setup">⚙</button>
+            <div class="web-wrap">
+              <button type="button" class="pill-btn" id="webBtn" aria-pressed="false" title="Hover for Quick / Deep search"><span class="state-dot" id="webDot" hidden></span><span id="webLabel">Web: Off</span></button>
+              <div class="web-menu" id="webMenu">
+                <div class="web-menu-card">
+                  <button type="button" class="web-opt" id="webQuickOpt">
+                    <span class="web-opt-top"><span>Quick search</span><span id="webQuickCheck"></span></span>
+                    <span class="web-opt-desc">Fast single-hop web lookup</span>
+                  </button>
+                  <button type="button" class="web-opt" id="webDeepOpt">
+                    <span class="web-opt-top"><span>Deep search</span><span id="webDeepCheck"></span></span>
+                    <span class="web-opt-desc">Multi-hop research with gap checks</span>
+                  </button>
+                  <div class="web-opt-sep" id="webOffSep" hidden></div>
+                  <button type="button" class="web-opt" id="webOffOpt" hidden>
+                    <span class="web-opt-top"><span>Turn web search off</span></span>
+                  </button>
+                </div>
+              </div>
             </div>
             <button class="action-btn" id="actionBtn" type="submit" title="Send message" aria-label="Send message">
               <svg id="sendIcon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -288,7 +339,7 @@ BASELINE_HTML = """<!doctype html>
   </footer>
 </div>
 <dialog id="webDialog">
-  <h2>Web Search Setup (Opt-in)</h2>
+  <h2>Settings — Web Search (Opt-in)</h2>
   <p class="note">Web search is off by default. Configure a provider below (saved locally to <code>~/.solera/web.toml</code> with <code>0600</code> permissions) or via <code>SOLERA_WEB_PROVIDER</code>. Attached local files are never sent to search providers.</p>
   <div class="field">
     <label for="webProvider">Provider</label>
@@ -344,8 +395,14 @@ const thinkLabel = document.getElementById("thinkLabel");
 const webBtn = document.getElementById("webBtn");
 const webDot = document.getElementById("webDot");
 const webLabel = document.getElementById("webLabel");
-const webModeSel = document.getElementById("webMode");
-const webCfgBtn = document.getElementById("webCfgBtn");
+const webQuickOpt = document.getElementById("webQuickOpt");
+const webDeepOpt = document.getElementById("webDeepOpt");
+const webQuickCheck = document.getElementById("webQuickCheck");
+const webDeepCheck = document.getElementById("webDeepCheck");
+const webOffSep = document.getElementById("webOffSep");
+const webOffOpt = document.getElementById("webOffOpt");
+const settingsBtn = document.getElementById("settingsBtn");
+const settingsSub = document.getElementById("settingsSub");
 const composerHint = document.getElementById("composerHint");
 const webDialog = document.getElementById("webDialog");
 const webProviderSel = document.getElementById("webProvider");
@@ -368,6 +425,8 @@ let chatEpoch = 0;
 let autoScroll = true;
 let thinkEnabled = false;
 let webEnabled = false;
+let webMode = "quick";
+let pendingWebMode = null;
 let webCfg = { configured: false, provider: "", has_api_key: false, searxng_url: "", source: "none" };
 
 if (window.innerWidth < 760) sidebar.classList.add("collapsed");
@@ -660,13 +719,21 @@ function updateControls() {
   webBtn.classList.toggle("active", webEnabled);
   webBtn.setAttribute("aria-pressed", String(webEnabled));
   webDot.hidden = !webEnabled;
-  webLabel.textContent = !webCfg.configured ? "Web: Setup" : (webEnabled ? "Web: On" : "Web: Off");
+  webLabel.textContent = webEnabled
+    ? (webMode === "deep" ? "Web: Deep" : "Web: Quick")
+    : "Web: Off";
   webBtn.title = webCfg.configured
-    ? ("Web search (" + webCfg.provider + ") — click to turn " + (webEnabled ? "off" : "on"))
-    : "Web search is off — click to configure a provider";
-  webModeSel.hidden = !webEnabled;
+    ? ("Web search (" + webCfg.provider + ") — hover for Quick / Deep")
+    : "Web search not configured — hover to choose Quick / Deep or open Settings";
+  webQuickOpt.classList.toggle("selected", webEnabled && webMode === "quick");
+  webDeepOpt.classList.toggle("selected", webEnabled && webMode === "deep");
+  webQuickCheck.textContent = (webEnabled && webMode === "quick") ? "✓" : "";
+  webDeepCheck.textContent = (webEnabled && webMode === "deep") ? "✓" : "";
+  webOffSep.hidden = !webEnabled;
+  webOffOpt.hidden = !webEnabled;
+  settingsSub.textContent = webCfg.configured ? ("Web: " + webCfg.provider) : "Web: Off";
   composerHint.textContent = webEnabled
-    ? ("Web: On (" + webCfg.provider + ") · local files stay on Mac")
+    ? ("Web: " + (webMode === "deep" ? "Deep" : "Quick") + " (" + webCfg.provider + ") · local files stay on Mac")
     : "Drop files · stays offline";
   if (switching) {
     emptyTitle.textContent = "Loading model…";
@@ -909,11 +976,32 @@ function openWebDialog() {
 }
 
 webProviderSel.addEventListener("change", syncWebDialogFields);
-document.getElementById("webCancel").onclick = () => webDialog.close();
-webCfgBtn.onclick = openWebDialog;
+document.getElementById("webCancel").onclick = () => { pendingWebMode = null; webDialog.close(); };
+settingsBtn.onclick = () => { pendingWebMode = null; openWebDialog(); };
+
+function selectWebMode(mode) {
+  if (!webCfg.configured) {
+    pendingWebMode = mode;
+    openWebDialog();
+    return;
+  }
+  webMode = mode;
+  webEnabled = true;
+  updateControls();
+  webBtn.blur();
+}
+
+webQuickOpt.onclick = () => selectWebMode("quick");
+webDeepOpt.onclick = () => selectWebMode("deep");
+webOffOpt.onclick = () => {
+  webEnabled = false;
+  updateControls();
+  webBtn.blur();
+};
 
 webBtn.onclick = () => {
   if (!webCfg.configured) {
+    pendingWebMode = webMode || "quick";
     openWebDialog();
     return;
   }
@@ -936,7 +1024,13 @@ document.getElementById("webSave").onclick = async () => {
     const data = await res.json();
     if (!res.ok) throw new Error((data.error && data.error.message) || ("HTTP " + res.status));
     webCfg = data;
-    webEnabled = Boolean(webCfg.configured);
+    if (webCfg.configured) {
+      if (pendingWebMode) webMode = pendingWebMode;
+      webEnabled = true;
+    } else {
+      webEnabled = false;
+    }
+    pendingWebMode = null;
     updateControls();
     webDialog.close();
   } catch (err) {
@@ -1053,7 +1147,7 @@ form.addEventListener("submit", async (e) => {
     };
     if (webEnabled) {
       payload.web = true;
-      payload.web_mode = webModeSel.value || "quick";
+      payload.web_mode = webMode || "quick";
     }
     const res = await fetch("/v1/chat/completions", {
       method: "POST",
