@@ -1,14 +1,25 @@
 # solera-llm
 
-Run mixture-of-experts (MoE) language models on a Mac in about a third of the RAM they normally
-need. Solera keeps the model's always-used weights in memory and streams the rest (the experts)
-from the SSD as each token needs them. A capped pool of recently used experts stays in RAM.
-No retraining, no new weights: it runs the standard MLX 4-bit checkpoints.
+A **lightweight local model server** for running mixture-of-experts (MoE) language models on Apple
+silicon in about a third of the RAM they normally need. Solera keeps the model's always-used weights
+in memory and streams the rest (the experts) from the SSD as each token needs them, with a capped
+pool of recently used experts in RAM. Only one model is held in memory at a time, and wrapper mode
+starts at ~0 GB MLX RAM until you pick a model.
 
-Three ways to run it (all 100% local — no data leaves your Mac):
+**Built on MLX (`mlx` / `mlx-lm`):** Solera is built directly on Apple's
+[MLX](https://github.com/ml-explore/mlx) and [mlx-lm](https://github.com/ml-explore/mlx-lm), and
+depends on standard MLX 4-bit sparse MoE checkpoints (`mlx-community`) to take full advantage of
+Apple silicon unified-memory, quantized `SwitchGLU`, and SSD-streaming optimizations. No retraining
+and no custom weight formats — new MoE families become supported as `mlx-lm` adds them.
+
+Three ways to run it (100% local by default — nothing leaves your Mac unless you explicitly configure opt-in web search):
+- **OpenAI-compatible server:** `solera serve [model] --port 11500` — serves standard OpenAI
+  `/v1/chat/completions` (streaming, tool calls, `reasoning_content`) and `/v1/models` on
+  `127.0.0.1`, ready to plug into **OpenCode, Cline, Continue, Open WebUI**, or any OpenAI SDK.
+- **Baseline web app:** `solera app [model]` — starts the lightweight server and opens the built-in
+  offline browser chat UI at `http://127.0.0.1:11500/` (live model switching, local chat history,
+  reasoning toggle, offline file inspection, per-turn prefill/decode stats, and opt-in BYO web search).
 - **CLI:** `solera run <model>` — interactive terminal chat.
-- **Baseline web app:** `solera app <model>` — starts the local server and opens the built-in offline browser chat UI at `http://127.0.0.1:11500/`.
-- **OpenAI-compatible server:** `solera serve <model> --port 11500` — serves `/v1/chat/completions`, `/v1/models`, `/stats`, and the baseline web UI on `127.0.0.1`.
 
 **Status: 0.1 in development.** Apple silicon only. Tested on an M4 Max with 36 GB; 16 GB is the
 intended minimum and is not tested yet.
@@ -115,20 +126,35 @@ uv run solera app                     # wrapper mode: opens browser immediately,
 uv run solera app qwen36-35b          # preload qwen36-35b, with live switching to other local models
 ```
 
-Starts the local server on `127.0.0.1:11500` and opens the built-in, zero-CDN offline chat UI in
-your browser (live model & strategy switcher, Unload to free RAM, streaming replies, Stop, New chat,
-live RAM and tok/s). Switching models unloads the previous model before loading the next so only one
-model is held in RAM at a time.
+Starts the lightweight local server on `127.0.0.1:11500` and opens the built-in, zero-CDN offline
+chat UI in your browser:
+- **Low-RAM live model switching:** switch models or strategies from the top menu (or click Unload
+  to return to ~0 GB MLX RAM) while keeping your conversation context intact. Switching strictly
+  unloads the previous model before loading the next so only one model is ever in RAM.
+- **Reasoning (`Think` toggle):** per-request thinking mode with live-streaming collapsible thought
+  blocks (`delta.reasoning_content`).
+- **Offline file inspection:** attach or drag-and-drop local text, code, CSV, JSON, Markdown,
+  HTML, DOCX/RTF, or PDF files (extracted locally on `127.0.0.1`, never persisted to disk).
+- **Opt-in BYO web search:** strictly off by default; configure Brave, Tavily, Exa, SearXNG, or
+  Open (Wikipedia + arXiv) in **Settings** (saved to `~/.solera/web.toml` with `0600` permissions)
+  or via `SOLERA_WEB_PROVIDER` / `SOLERA_WEB_API_KEY` / `SOLERA_SEARXNG_URL` for `Quick` or `Deep`
+  cited search. Attached local files are stripped before search planning and never leave your Mac.
+- **Chat history & per-turn stats:** collapsible on-device chat history sidebar and per-reply
+  `Prefill` / `Decode` tok/s metrics.
 
-### 3. OpenAI-compatible server (for apps, editors, and agents)
+### 3. OpenAI-compatible server (for OpenCode, Cline, editors, and agents)
 
 ```bash
 uv run solera serve qwen36-35b --port 11500
 uv run solera serve --lazy --models-dir ~/models/packed --port 11500
 ```
 
-Binds to `127.0.0.1` only. Point any OpenAI-compatible client or agent (or `curl`) at
-`http://127.0.0.1:11500/v1`:
+Binds to `127.0.0.1` only and speaks the standard **OpenAI API format** (`/v1/chat/completions`,
+`/v1/models`, streaming SSE, tool calls, and `reasoning_content`). Use it directly with coding
+agents and apps such as **OpenCode, Cline, Continue, Open WebUI**, or any OpenAI SDK by setting:
+- **Base URL:** `http://127.0.0.1:11500/v1`
+- **API key:** any placeholder string (local server, no key required)
+- **Model:** e.g. `qwen36-35b:top4`, `gemma4-26b:top4`, or `glm47-flash:top2`
 
 ```bash
 curl http://127.0.0.1:11500/v1/chat/completions \
