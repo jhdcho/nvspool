@@ -32,7 +32,7 @@ BASELINE_HTML = """<!doctype html>
     margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
     background: var(--bg); color: var(--fg); display: flex; height: 100vh; overflow: hidden;
   }
-  select, button, textarea, input[type="text"], input[type="password"] {
+  select, button, textarea, input[type="text"], input[type="password"], input[type="number"] {
     font: inherit; color: var(--fg); background: var(--bg);
     border: 1px solid var(--border); border-radius: 8px;
   }
@@ -258,7 +258,8 @@ BASELINE_HTML = """<!doctype html>
     padding: 18px 20px; width: min(440px, 92vw); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
   }
   dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
-  dialog h2 { margin: 0 0 8px; font-size: 16px; }
+  dialog h2 { margin: 0 0 10px; font-size: 16px; }
+  dialog h3 { margin: 14px 0 6px; font-size: 13.5px; padding-top: 12px; border-top: 1px solid var(--border); }
   dialog p.note { margin: 0 0 12px; font-size: 12.5px; color: var(--muted); line-height: 1.45; }
   .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; }
   .field label { font-size: 12.5px; font-weight: 500; }
@@ -343,7 +344,23 @@ BASELINE_HTML = """<!doctype html>
   </footer>
 </div>
 <dialog id="webDialog">
-  <h2>Settings — Web Search (Opt-in)</h2>
+  <h2>Settings</h2>
+  <div class="field">
+    <label for="contextPreset">Context length (prompt + reply tokens)</label>
+    <select id="contextPreset">
+      <option value="32768">32,768 (32K)</option>
+      <option value="65536">65,536 (64K)</option>
+      <option value="131072">131,072 (128K)</option>
+      <option value="262144">262,144 (256K)</option>
+      <option value="custom">Custom…</option>
+    </select>
+  </div>
+  <div class="field" id="contextCustomField" hidden>
+    <label for="contextCustom">Custom context tokens</label>
+    <input type="number" id="contextCustom" min="512" step="1024" placeholder="e.g. 98304">
+  </div>
+  <p class="note">Applies immediately without reloading weights. KV cache grows dynamically with prompt length; larger active contexts use more RAM.</p>
+  <h3>Web Search (Opt-in)</h3>
   <p class="note">Web search is off by default. Configure a provider below (saved locally to <code>~/.solera/web.toml</code> with <code>0600</code> permissions) or via <code>SOLERA_WEB_PROVIDER</code>. Attached local files are never sent to search providers.</p>
   <div class="field">
     <label for="webProvider">Provider</label>
@@ -409,6 +426,9 @@ const settingsBtn = document.getElementById("settingsBtn");
 const settingsSub = document.getElementById("settingsSub");
 const composerHint = document.getElementById("composerHint");
 const webDialog = document.getElementById("webDialog");
+const contextPresetSel = document.getElementById("contextPreset");
+const contextCustomField = document.getElementById("contextCustomField");
+const contextCustomInput = document.getElementById("contextCustom");
 const webProviderSel = document.getElementById("webProvider");
 const apiKeyField = document.getElementById("apiKeyField");
 const webApiKeyInput = document.getElementById("webApiKey");
@@ -424,6 +444,7 @@ let attachedFiles = [];
 let controller = null;
 let switching = false;
 let loadedModelName = null;
+let activeContext = null;
 let canSwitch = false;
 let chatEpoch = 0;
 let autoScroll = true;
@@ -800,6 +821,7 @@ async function refreshMeta() {
     const s = sRes.ok ? await sRes.json() : null;
     if (s) {
       loadedModelName = s.model ? baseName(s.model) : null;
+      activeContext = (typeof s.context === "number" && s.context > 0) ? s.context : activeContext;
       canSwitch = Boolean(s.can_switch);
     }
     if (mRes.ok) {
@@ -849,6 +871,9 @@ async function refreshMeta() {
         parts.push("No model loaded");
       }
       if (typeof s.phys_footprint_gb === "number") parts.push(s.phys_footprint_gb.toFixed(1) + " GB RAM");
+      if (typeof s.context === "number" && s.context > 0 && s.model) {
+        parts.push((s.context >= 1024 ? Math.round(s.context / 1024) + "K" : s.context) + " ctx");
+      }
       const dec = (s.last_request && typeof s.last_request.decode_tok_s === "number") ? s.last_request.decode_tok_s : s.decode_tok_s;
       if (typeof dec === "number" && dec > 0 && s.model) parts.push(dec.toFixed(1) + " tok/s");
       if (s.busy && !s.loading) parts.push("busy");
@@ -994,6 +1019,10 @@ thinkBtn.onclick = () => {
   updateControls();
 };
 
+function syncContextFields() {
+  contextCustomField.hidden = contextPresetSel.value !== "custom";
+}
+
 function syncWebDialogFields() {
   const p = webProviderSel.value;
   apiKeyField.hidden = !["brave", "tavily", "exa"].includes(p);
@@ -1005,6 +1034,16 @@ function syncWebDialogFields() {
 
 function openWebDialog() {
   webDialogErr.hidden = true;
+  const ctxVal = activeContext || 65536;
+  const presets = ["32768", "65536", "131072", "262144"];
+  if (presets.includes(String(ctxVal))) {
+    contextPresetSel.value = String(ctxVal);
+    contextCustomInput.value = "";
+  } else {
+    contextPresetSel.value = "custom";
+    contextCustomInput.value = String(ctxVal);
+  }
+  syncContextFields();
   webProviderSel.value = webCfg.provider || "";
   webApiKeyInput.value = "";
   webSearxUrlInput.value = webCfg.searxng_url || "";
@@ -1012,6 +1051,7 @@ function openWebDialog() {
   webDialog.showModal();
 }
 
+contextPresetSel.addEventListener("change", syncContextFields);
 webProviderSel.addEventListener("change", syncWebDialogFields);
 document.getElementById("webCancel").onclick = () => { pendingWebMode = null; webDialog.close(); };
 settingsBtn.onclick = () => { pendingWebMode = null; openWebDialog(); };
@@ -1049,26 +1089,51 @@ webBtn.onclick = () => {
 document.getElementById("webSave").onclick = async () => {
   webDialogErr.hidden = true;
   try {
-    const res = await fetch("/v1/web/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        provider: webProviderSel.value,
-        api_key: webApiKeyInput.value,
-        searxng_url: webSearxUrlInput.value,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error((data.error && data.error.message) || ("HTTP " + res.status));
-    webCfg = data;
-    if (webCfg.configured) {
-      if (pendingWebMode) webMode = pendingWebMode;
-      webEnabled = true;
-    } else {
-      webEnabled = false;
+    const rawCtx = contextPresetSel.value === "custom" ? contextCustomInput.value : contextPresetSel.value;
+    const nextCtx = parseInt(String(rawCtx || "").trim(), 10);
+    if (!Number.isInteger(nextCtx) || nextCtx <= 0) {
+      throw new Error("Context length must be a positive integer.");
+    }
+    if (nextCtx !== activeContext) {
+      const cRes = await fetch("/v1/models/load", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ context: nextCtx }),
+      });
+      const cData = await cRes.json();
+      if (!cRes.ok) throw new Error((cData.error && cData.error.message) || ("HTTP " + cRes.status));
+      activeContext = cData.context || nextCtx;
+    }
+
+    const webChanged = (
+      webProviderSel.value !== (webCfg.provider || "") ||
+      Boolean(webApiKeyInput.value.trim()) ||
+      (webProviderSel.value === "searxng" && webSearxUrlInput.value.trim() !== (webCfg.searxng_url || "")) ||
+      Boolean(pendingWebMode)
+    );
+    if (webChanged) {
+      const res = await fetch("/v1/web/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: webProviderSel.value,
+          api_key: webApiKeyInput.value,
+          searxng_url: webSearxUrlInput.value,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error((data.error && data.error.message) || ("HTTP " + res.status));
+      webCfg = data;
+      if (webCfg.configured) {
+        if (pendingWebMode) webMode = pendingWebMode;
+        webEnabled = true;
+      } else {
+        webEnabled = false;
+      }
     }
     pendingWebMode = null;
     updateControls();
+    await refreshMeta();
     webDialog.close();
   } catch (err) {
     webDialogErr.textContent = String(err.message || err);

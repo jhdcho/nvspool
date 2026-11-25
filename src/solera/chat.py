@@ -24,7 +24,7 @@ import time
 
 import mlx.core as mx
 
-from solera.profile import STRATEGIES, resolve
+from solera.profile import STRATEGIES, resolve, validate_context
 from solera.session import Session
 from solera.sysmem import rusage
 
@@ -272,6 +272,10 @@ class Engine:
             self.rt._init_prefetch(k)
         self.strategy = s
 
+    def set_context(self, context):
+        """Update the prompt+reply context limit in tokens without reloading weights."""
+        self.p.context = validate_context(context)
+
     def _resolve_thinking(self, thinking=None, reasoning_effort=None):
         eff = reasoning_effort.strip().lower() if isinstance(reasoning_effort, str) and reasoning_effort.strip() else None
         if thinking is None:
@@ -469,7 +473,7 @@ def format_stats(s):
                  f"memory {s.get('phys_footprint_gb', 0.0):.2f} GB in use (peak {s.get('peak_phys_footprint_gb', 0.0):.2f} GB), "
                  f"MLX {s.get('mx_active_gb', 0.0):.2f} GB"]
         return "\n".join(lines)
-    lines = [f"model {s['model']}  cap {s['cap']}  path {s['path']}  requests {s.get('requests', '-')}",
+    lines = [f"model {s['model']}  cap {s['cap']}  path {s['path']}  context {s.get('context', '-')}  requests {s.get('requests', '-')}",
              f"memory {s['phys_footprint_gb']:.2f} GB in use (peak {s['peak_phys_footprint_gb']:.2f} GB), "
              f"MLX {s['mx_active_gb']:.2f} GB, pool {s.get('pool_experts', '-')} experts"]
     r = s.get("last_request")
@@ -485,7 +489,7 @@ def format_stats(s):
     return "\n".join(lines)
 
 
-HELP = "/set strategy <exact|top6|top4|fill71>   /stats   /clear   /bye"
+HELP = "/set strategy <exact|top6|top4|fill71>   /set context <N>   /stats   /clear   /bye"
 
 
 def repl(engine, max_tokens=None, temp=0.0, read=input, write=None):
@@ -519,6 +523,13 @@ def repl(engine, max_tokens=None, temp=0.0, read=input, write=None):
                     write(f"strategy {parts[2]}\n")
                 except ValueError as e:
                     write(f"{e}\n")
+            elif len(parts) == 3 and parts[1] == "context":
+                try:
+                    n = int(parts[2])
+                    engine.set_context(n)
+                    write(f"context {engine.p.context}\n")
+                except ValueError as e:
+                    write(f"{e}\n")
             else:
                 write(HELP + "\n")
             continue
@@ -546,10 +557,11 @@ def prefetch_for(profile, strategy):
     return profile.decode_prefetch if ok else 0
 
 
-def open_engine(model, cap=None, path=None, strategy=None, ram_gb=None, store=None):
-    """store: a model directory to open instead of the profile's (solera.storage.ensure)."""
+def open_engine(model, cap=None, path=None, strategy=None, ram_gb=None, store=None, context=None):
+    """store: a model directory to open instead of the profile's (solera.storage.ensure).
+    context: optional context limit in tokens replacing the profile's default."""
     from solera.core import Runtime
-    p = resolve(model, cap=cap, path=path, strategy=strategy, ram_gb=ram_gb)
+    p = resolve(model, cap=cap, path=path, strategy=strategy, ram_gb=ram_gb, context=context)
     if store:
         p.packed = str(store)
     rt = Runtime(p.packed, cap=p.cap, strategy=p.strategy, path=p.path, width=p.window,
@@ -562,13 +574,20 @@ def main(argv):
     ap.add_argument("model", nargs="?", default="qwen36-35b")
     ap.add_argument("--cap", type=int)
     ap.add_argument("--ram-gb", type=int, help="memory tier from the profile's tiers table (e.g. 10, 8, 6)")
+    ap.add_argument("--context", type=int, help="context limit in tokens, prompt plus reply (default: the profile's)")
     ap.add_argument("--path")
     ap.add_argument("--max-tokens", type=int)
     ap.add_argument("--temp", type=float, default=0.0)
     from solera import storage
     storage.add_args(ap)
     a = ap.parse_args(argv)
-    store = storage.ensure(resolve(a.model, cap=a.cap, path=a.path, ram_gb=a.ram_gb), a.storage, a.src, a.store_dir, a.side)
+    if a.context is not None:
+        try:
+            validate_context(a.context)
+        except ValueError as err:
+            ap.error(str(err))
+    store = storage.ensure(resolve(a.model, cap=a.cap, path=a.path, ram_gb=a.ram_gb, context=a.context),
+                           a.storage, a.src, a.store_dir, a.side)
     print(f"loading {store} ({storage.kind(store)} copy)...", flush=True)
-    engine = open_engine(a.model, a.cap, a.path, ram_gb=a.ram_gb, store=store)
+    engine = open_engine(a.model, a.cap, a.path, ram_gb=a.ram_gb, store=store, context=a.context)
     repl(engine, a.max_tokens, a.temp)
