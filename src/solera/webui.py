@@ -185,24 +185,29 @@ BASELINE_HTML = """<!doctype html>
   .pill-btn, .pill-select {
     height: 30px; line-height: 1; font-size: 12.5px; border-radius: 999px;
     padding: 0 11px; cursor: pointer; white-space: nowrap; flex-shrink: 0;
-    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    color: var(--muted);
   }
-  .pill-select { padding: 0 8px; }
-  .pill-btn:hover:not(:disabled) { background: var(--bg3); }
+  .pill-select { padding: 0 8px; color: var(--fg); }
+  .pill-btn:hover:not(:disabled) { background: var(--bg3); color: var(--fg); }
   .pill-btn.active {
-    background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 500;
+    background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600;
   }
+  .pill-btn.active:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent); }
   .pill-btn.icon-only { width: 30px; padding: 0; font-size: 13px; }
-  .pill-btn.send {
-    background: var(--accent); color: #fff; border-color: transparent; font-weight: 500; padding: 0 15px;
+  .action-btn {
+    width: 32px; height: 32px; border-radius: 999px; padding: 0; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+    background: var(--accent); color: #fff; border: 1px solid transparent;
+    transition: background 0.12s ease, transform 0.08s ease;
   }
-  .pill-btn.send:hover:not(:disabled) { filter: brightness(1.06); background: var(--accent); }
-  .pill-btn.stop { border-color: var(--danger); color: var(--danger); font-weight: 500; padding: 0 13px; }
-  .dot {
-    width: 6px; height: 6px; border-radius: 999px; background: var(--muted); flex-shrink: 0;
+  .action-btn:hover:not(:disabled) { filter: brightness(1.08); }
+  .action-btn:active:not(:disabled) { transform: scale(0.95); }
+  .action-btn.stopping { background: var(--fg); color: var(--bg); }
+  .action-btn svg { display: block; }
+  .state-dot {
+    width: 6px; height: 6px; border-radius: 999px; background: currentColor; flex-shrink: 0;
   }
-  .dot.ready { background: var(--ok); }
-  .dot.on { background: var(--accent); }
   .hint { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
 
   @media (max-width: 720px) {
@@ -259,17 +264,23 @@ BASELINE_HTML = """<!doctype html>
             <span class="hint" id="composerHint">Drop files · stays offline</span>
           </div>
           <div class="bar-right">
-            <button type="button" class="pill-btn" id="thinkBtn" aria-pressed="false" title="Toggle model reasoning / thinking">Think</button>
+            <button type="button" class="pill-btn" id="thinkBtn" aria-pressed="false" title="Toggle model reasoning / thinking"><span class="state-dot" id="thinkDot" hidden></span><span id="thinkLabel">Think: Off</span></button>
             <div class="web-group">
-              <button type="button" class="pill-btn" id="webBtn" aria-pressed="false" title="Toggle opt-in web search"><span class="dot" id="webDot"></span><span id="webLabel">Web</span></button>
+              <button type="button" class="pill-btn" id="webBtn" aria-pressed="false" title="Toggle opt-in web search"><span class="state-dot" id="webDot" hidden></span><span id="webLabel">Web: Setup</span></button>
               <select id="webMode" class="pill-select" hidden title="Web search depth">
                 <option value="quick">Quick</option>
                 <option value="deep">Deep</option>
               </select>
               <button type="button" class="pill-btn icon-only" id="webCfgBtn" title="Web search setup">⚙</button>
             </div>
-            <button class="pill-btn stop" id="stop" type="button" hidden>Stop</button>
-            <button class="pill-btn send" id="send" type="submit">Send</button>
+            <button class="action-btn" id="actionBtn" type="submit" title="Send message" aria-label="Send message">
+              <svg id="sendIcon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M8 13V3M8 3L3.75 7.25M8 3L12.25 7.25" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <svg id="stopIcon" width="12" height="12" viewBox="0 0 12 12" fill="currentColor" hidden aria-hidden="true">
+                <rect x="1" y="1" width="10" height="10" rx="2"/>
+              </svg>
+            </button>
           </div>
         </div>
       </form>
@@ -320,13 +331,16 @@ const modelSel = document.getElementById("model");
 const unloadBtn = document.getElementById("unload");
 const statsEl = document.getElementById("stats");
 const input = document.getElementById("input");
-const sendBtn = document.getElementById("send");
-const stopBtn = document.getElementById("stop");
+const actionBtn = document.getElementById("actionBtn");
+const sendIcon = document.getElementById("sendIcon");
+const stopIcon = document.getElementById("stopIcon");
 const form = document.getElementById("form");
 const fileInput = document.getElementById("fileInput");
 const attachBtn = document.getElementById("attachBtn");
 const fileChips = document.getElementById("fileChips");
 const thinkBtn = document.getElementById("thinkBtn");
+const thinkDot = document.getElementById("thinkDot");
+const thinkLabel = document.getElementById("thinkLabel");
 const webBtn = document.getElementById("webBtn");
 const webDot = document.getElementById("webDot");
 const webLabel = document.getElementById("webLabel");
@@ -550,7 +564,6 @@ function openChatById(id) {
   chatEpoch += 1;
   if (controller) controller.abort();
   controller = null;
-  stopBtn.hidden = true;
   activeChatId = rec.id;
   messages = (rec.messages || []).slice();
   entries = (rec.entries || []).slice();
@@ -587,7 +600,6 @@ function resetConversation() {
   chatEpoch += 1;
   if (controller) controller.abort();
   controller = null;
-  stopBtn.hidden = true;
   activeChatId = null;
   messages = [];
   entries = [];
@@ -621,26 +633,40 @@ function renderFileChips() {
 }
 
 function updateControls() {
-  const busy = switching || Boolean(controller);
+  const streaming = Boolean(controller);
+  const busy = switching || streaming;
   const ready = Boolean(modelSel.value) && !busy;
   modelSel.disabled = busy;
   unloadBtn.disabled = busy;
   unloadBtn.hidden = !(canSwitch && loadedModelName);
-  sendBtn.disabled = !ready;
   attachBtn.disabled = busy;
+
+  // Single morphing Send (up-arrow) <-> Stop (filled square) button
+  actionBtn.type = streaming ? "button" : "submit";
+  actionBtn.disabled = !streaming && !ready;
+  actionBtn.classList.toggle("stopping", streaming);
+  actionBtn.title = streaming ? "Stop generation" : "Send message";
+  actionBtn.setAttribute("aria-label", streaming ? "Stop generation" : "Send message");
+  sendIcon.hidden = streaming;
+  stopIcon.hidden = !streaming;
+
+  // Explicit On/Off state cues for Think & Web (colored dot + highlight ONLY when On)
   thinkBtn.classList.toggle("active", thinkEnabled);
   thinkBtn.setAttribute("aria-pressed", String(thinkEnabled));
+  thinkDot.hidden = !thinkEnabled;
+  thinkLabel.textContent = thinkEnabled ? "Think: On" : "Think: Off";
+
   if (!webCfg.configured) webEnabled = false;
   webBtn.classList.toggle("active", webEnabled);
   webBtn.setAttribute("aria-pressed", String(webEnabled));
-  webDot.className = "dot" + (webEnabled ? " on" : (webCfg.configured ? " ready" : ""));
-  webLabel.textContent = "Web";
+  webDot.hidden = !webEnabled;
+  webLabel.textContent = !webCfg.configured ? "Web: Setup" : (webEnabled ? "Web: On" : "Web: Off");
   webBtn.title = webCfg.configured
-    ? ("Web search via " + webCfg.provider + " (" + (webEnabled ? "on" : "off") + ")")
-    : "Configure opt-in web search";
+    ? ("Web search (" + webCfg.provider + ") — click to turn " + (webEnabled ? "off" : "on"))
+    : "Web search is off — click to configure a provider";
   webModeSel.hidden = !webEnabled;
   composerHint.textContent = webEnabled
-    ? ("Web (" + webCfg.provider + ") · local files stay on Mac")
+    ? ("Web: On (" + webCfg.provider + ") · local files stay on Mac")
     : "Drop files · stays offline";
   if (switching) {
     emptyTitle.textContent = "Loading model…";
@@ -976,12 +1002,14 @@ unloadBtn.addEventListener("click", async () => {
   }
 });
 
-stopBtn.onclick = () => { if (controller) controller.abort(); };
+actionBtn.addEventListener("click", () => {
+  if (controller) controller.abort();
+});
 
 input.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault();
-    form.requestSubmit();
+    if (!controller) form.requestSubmit();
   }
 });
 
@@ -1015,7 +1043,6 @@ form.addEventListener("submit", async (e) => {
   let turnSources = [];
   const ctrl = new AbortController();
   controller = ctrl;
-  stopBtn.hidden = false;
   updateControls();
   try {
     const payload = {
@@ -1108,7 +1135,6 @@ form.addEventListener("submit", async (e) => {
   } finally {
     if (epoch === chatEpoch) {
       controller = null;
-      stopBtn.hidden = true;
       updateControls();
       refreshMeta();
     }
