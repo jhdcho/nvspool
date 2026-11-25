@@ -1,8 +1,9 @@
 """Minimal, 100%-offline baseline web chat UI served at `GET /` by `solera serve` / `solera app`.
 
 Zero external scripts, fonts, or CDN calls: everything stays on 127.0.0.1.
-Supports preloaded models with live switching, wrapper (lazy-load) startup,
-per-request reasoning (Think toggle), offline local file inspection, and opt-in BYO web search.
+Supports preloaded models with live switching (preserving chat context), wrapper (lazy-load)
+startup, local chat history sidebar, per-request reasoning with sticky-bottom scroll,
+offline local file inspection, and opt-in BYO web search.
 """
 
 BASELINE_HTML = """<!doctype html>
@@ -14,34 +15,90 @@ BASELINE_HTML = """<!doctype html>
 <style>
   :root {
     color-scheme: light dark;
-    --bg: #ffffff; --bg2: #f5f5f7; --bg3: #ebebf0; --fg: #1d1d1f; --muted: #6e6e73;
+    --bg: #ffffff; --bg2: #f5f5f7; --bg3: #e9e9ee; --fg: #1d1d1f; --muted: #6e6e73;
     --border: #d2d2d7; --accent: #0071e3; --accent-soft: #e6f2ff; --user: #e8f1fc;
+    --ok: #28a745; --danger: #d93025;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #161618; --bg2: #222226; --bg3: #2c2c32; --fg: #f5f5f7; --muted: #98989d;
-      --border: #3a3a3f; --accent: #0a84ff; --accent-soft: #142c47; --user: #1b3252;
+      --bg: #161618; --bg2: #202024; --bg3: #2b2b31; --fg: #f5f5f7; --muted: #98989d;
+      --border: #38383e; --accent: #0a84ff; --accent-soft: #142c47; --user: #1b3252;
+      --ok: #30d158; --danger: #ff6b6b;
     }
   }
   * { box-sizing: border-box; }
   body {
     margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-    background: var(--bg); color: var(--fg); display: flex; flex-direction: column; height: 100vh;
+    background: var(--bg); color: var(--fg); display: flex; height: 100vh; overflow: hidden;
   }
-  header {
-    display: flex; align-items: center; gap: 8px; padding: 10px 16px; flex-wrap: wrap;
-    border-bottom: 1px solid var(--border); background: var(--bg2);
-  }
-  header h1 { font-size: 15px; margin: 0 4px 0 0; font-weight: 600; }
   select, button, textarea, input[type="text"], input[type="password"] {
     font: inherit; color: var(--fg); background: var(--bg);
     border: 1px solid var(--border); border-radius: 8px;
   }
-  select, header button, .pill-btn { padding: 5px 10px; font-size: 13px; cursor: pointer; }
-  select:disabled, button:disabled { opacity: 0.5; cursor: default; }
+  select:disabled, button:disabled { opacity: 0.48; cursor: default; }
+
+  /* Sidebar (chat history) */
+  aside.sidebar {
+    width: 256px; flex-shrink: 0; display: flex; flex-direction: column;
+    background: var(--bg2); border-right: 1px solid var(--border); height: 100vh;
+  }
+  aside.sidebar.collapsed { display: none; }
+  .sidebar-top {
+    padding: 10px 12px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 8px;
+  }
+  .new-chat-btn {
+    flex: 1; height: 32px; padding: 0 12px; font-size: 13px; font-weight: 500;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    border-radius: 8px; cursor: pointer; background: var(--bg);
+  }
+  .new-chat-btn:hover:not(:disabled) { background: var(--bg3); }
+  .history-list {
+    flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 2px;
+  }
+  .history-empty {
+    padding: 18px 12px; font-size: 12.5px; color: var(--muted); text-align: center; line-height: 1.45;
+  }
+  .history-item {
+    display: flex; align-items: center; gap: 6px; padding: 7px 9px; border-radius: 8px;
+    cursor: pointer; border: 1px solid transparent; min-width: 0;
+  }
+  .history-item:hover { background: var(--bg3); }
+  .history-item.active { background: var(--accent-soft); border-color: var(--accent); }
+  .history-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .history-title {
+    font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .history-sub {
+    font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .history-del {
+    border: none; background: transparent; color: var(--muted); width: 22px; height: 22px;
+    padding: 0; border-radius: 6px; font-size: 15px; line-height: 1; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    opacity: 0; flex-shrink: 0;
+  }
+  .history-item:hover .history-del, .history-item.active .history-del { opacity: 0.8; }
+  .history-del:hover { opacity: 1; background: var(--bg); color: var(--danger); }
+
+  /* Main workspace */
+  .workspace {
+    flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; gap: 8px; padding: 9px 14px; flex-wrap: wrap;
+    border-bottom: 1px solid var(--border); background: var(--bg2);
+  }
+  header h1 { font-size: 15px; margin: 0 4px 0 0; font-weight: 600; }
+  header select, header button {
+    height: 30px; padding: 0 10px; font-size: 13px; line-height: 1; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .sidebar-toggle { width: 30px; padding: 0 !important; font-size: 15px !important; }
   .stats { margin-left: auto; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
   main {
-    flex: 1; overflow-y: auto; padding: 20px 16px; max-width: 820px; width: 100%; margin: 0 auto;
+    flex: 1; overflow-y: auto; padding: 20px 16px; max-width: 840px; width: 100%; margin: 0 auto;
     display: flex; flex-direction: column; gap: 14px; position: relative;
   }
   main.drag-over { outline: 2px dashed var(--accent); outline-offset: -8px; background: var(--accent-soft); }
@@ -49,9 +106,12 @@ BASELINE_HTML = """<!doctype html>
   .empty strong { color: var(--fg); display: block; font-size: 18px; margin-bottom: 6px; }
   .msg { padding: 10px 14px; border-radius: 12px; line-height: 1.5; word-wrap: break-word; }
   .msg.user { align-self: flex-end; background: var(--user); max-width: 82%; white-space: pre-wrap; }
-  .msg.assistant { align-self: flex-start; background: var(--bg2); max-width: 92%; display: flex; flex-direction: column; gap: 8px; }
-  .msg.notice { align-self: center; font-size: 12px; color: var(--muted); padding: 4px 10px; }
-  .msg.error { color: #ff6b6b; background: var(--bg2); white-space: pre-wrap; }
+  .msg.assistant {
+    align-self: flex-start; background: var(--bg2); max-width: 92%;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .msg.notice { align-self: center; font-size: 12px; color: var(--muted); padding: 3px 10px; }
+  .msg.error { color: var(--danger); background: var(--bg2); white-space: pre-wrap; align-self: flex-start; max-width: 92%; }
   .reply-body { white-space: pre-wrap; }
   .status-line { font-size: 12px; color: var(--muted); }
   details.thinking {
@@ -67,54 +127,89 @@ BASELINE_HTML = """<!doctype html>
   .thinking-body {
     margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border);
     white-space: pre-wrap; color: var(--muted); font-size: 12.5px; line-height: 1.45;
-    max-height: 280px; overflow-y: auto;
+    max-height: 260px; overflow-y: auto;
   }
-  .sources { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 4px; border-top: 1px solid var(--border); }
+  .sources {
+    display: flex; flex-wrap: wrap; gap: 6px; padding-top: 6px; border-top: 1px solid var(--border);
+  }
   .source-pill {
+    display: inline-flex; align-items: center; height: 24px; line-height: 1;
     font-size: 12px; color: var(--accent); background: var(--bg); border: 1px solid var(--border);
-    border-radius: 999px; padding: 2px 8px; text-decoration: none; max-width: 240px;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    border-radius: 999px; padding: 0 9px; text-decoration: none; max-width: 240px;
   }
+  .source-pill span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .source-pill:hover { border-color: var(--accent); }
   .user-files { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
   .user-file-tag {
+    display: inline-flex; align-items: center; height: 22px; line-height: 1;
     font-size: 11.5px; color: var(--muted); background: var(--bg); border: 1px solid var(--border);
-    border-radius: 6px; padding: 2px 7px;
+    border-radius: 6px; padding: 0 7px; max-width: 240px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
+
+  /* Unified bottom composer (Claude / ChatGPT style) */
   footer {
-    border-top: 1px solid var(--border); padding: 10px 16px 12px; background: var(--bg2);
+    padding: 8px 16px 14px; background: var(--bg);
   }
-  .composer-wrap { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
-  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .composer-card {
+    max-width: 840px; margin: 0 auto; border: 1px solid var(--border); border-radius: 16px;
+    background: var(--bg2); padding: 8px 10px 8px 12px;
+    display: flex; flex-direction: column; gap: 6px;
+    transition: border-color 0.12s ease;
+  }
+  .composer-card:focus-within { border-color: var(--accent); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 2px; }
   .chip {
-    display: inline-flex; align-items: center; gap: 6px; font-size: 12px;
-    background: var(--bg); border: 1px solid var(--border); border-radius: 999px; padding: 3px 9px;
+    display: inline-flex; align-items: center; gap: 6px; height: 26px; max-width: 260px;
+    font-size: 12px; line-height: 1; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 999px; padding: 0 6px 0 10px;
   }
+  .chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .chip button {
-    border: none; background: transparent; padding: 0 2px; font-size: 14px; line-height: 1;
-    color: var(--muted); cursor: pointer;
+    border: none; background: transparent; width: 18px; height: 18px; padding: 0;
+    font-size: 14px; line-height: 1; color: var(--muted); cursor: pointer; border-radius: 999px;
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
   }
-  .chip button:hover { color: var(--fg); }
-  .toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .pill-btn {
-    border-radius: 999px; font-size: 12.5px; padding: 4px 10px;
-    display: inline-flex; align-items: center; gap: 4px;
+  .chip button:hover { background: var(--bg3); color: var(--fg); }
+  form { display: flex; flex-direction: column; gap: 6px; }
+  textarea {
+    width: 100%; border: none; background: transparent; padding: 4px 2px;
+    resize: none; min-height: 36px; max-height: 180px; line-height: 1.45; outline: none;
   }
+  .composer-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .bar-left, .bar-right, .web-group {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  }
+  .pill-btn, .pill-select {
+    height: 30px; line-height: 1; font-size: 12.5px; border-radius: 999px;
+    padding: 0 11px; cursor: pointer; white-space: nowrap; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  }
+  .pill-select { padding: 0 8px; }
+  .pill-btn:hover:not(:disabled) { background: var(--bg3); }
   .pill-btn.active {
     background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 500;
   }
-  .icon-btn { padding: 4px 8px; font-size: 12.5px; border-radius: 999px; cursor: pointer; }
-  .toolbar select { padding: 3px 7px; font-size: 12px; border-radius: 999px; }
-  .hint { margin-left: auto; font-size: 11.5px; color: var(--muted); }
-  form { display: flex; gap: 8px; align-items: flex-end; }
-  textarea {
-    flex: 1; padding: 10px 12px; resize: none; min-height: 44px; max-height: 180px; line-height: 1.4;
+  .pill-btn.icon-only { width: 30px; padding: 0; font-size: 13px; }
+  .pill-btn.send {
+    background: var(--accent); color: #fff; border-color: transparent; font-weight: 500; padding: 0 15px;
   }
-  .send {
-    background: var(--accent); color: #fff; border-color: transparent;
-    padding: 10px 16px; font-weight: 500; cursor: pointer;
+  .pill-btn.send:hover:not(:disabled) { filter: brightness(1.06); background: var(--accent); }
+  .pill-btn.stop { border-color: var(--danger); color: var(--danger); font-weight: 500; padding: 0 13px; }
+  .dot {
+    width: 6px; height: 6px; border-radius: 999px; background: var(--muted); flex-shrink: 0;
   }
-  .stop { padding: 10px 14px; cursor: pointer; }
+  .dot.ready { background: var(--ok); }
+  .dot.on { background: var(--accent); }
+  .hint { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+
+  @media (max-width: 720px) {
+    aside.sidebar { position: fixed; z-index: 20; box-shadow: 4px 0 20px rgba(0, 0, 0, 0.2); }
+    .hint { display: none; }
+  }
+
   dialog {
     border: 1px solid var(--border); border-radius: 12px; background: var(--bg); color: var(--fg);
     padding: 18px 20px; width: min(440px, 92vw); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
@@ -125,48 +220,62 @@ BASELINE_HTML = """<!doctype html>
   .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; }
   .field label { font-size: 12.5px; font-weight: 500; }
   .field input, .field select { padding: 7px 10px; font-size: 13px; width: 100%; }
-  .dialog-err { color: #ff6b6b; font-size: 12.5px; margin-bottom: 10px; }
+  .dialog-err { color: var(--danger); font-size: 12.5px; margin-bottom: 10px; }
   .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
   .dialog-actions button { padding: 7px 14px; font-size: 13px; cursor: pointer; }
   .dialog-actions .primary { background: var(--accent); color: #fff; border-color: transparent; font-weight: 500; }
 </style>
 </head>
 <body>
-<header>
-  <h1>Solera</h1>
-  <select id="model" title="Model and strategy"></select>
-  <button id="unload" type="button" hidden title="Unload current model to free RAM">Unload</button>
-  <button id="clear" type="button">New chat</button>
-  <span class="stats" id="stats">Local · 127.0.0.1</span>
-</header>
-<main id="chat">
-  <div class="empty" id="empty">
-    <strong id="emptyTitle">Local MoE chat</strong>
-    <span id="emptyBody">Everything runs on this Mac via <code>/v1/chat/completions</code>. Nothing leaves your machine.</span>
+<aside class="sidebar" id="sidebar">
+  <div class="sidebar-top">
+    <button type="button" class="new-chat-btn" id="newChatBtn">+ New chat</button>
   </div>
-</main>
-<footer>
-  <div class="composer-wrap">
-    <div class="chips" id="fileChips" hidden></div>
-    <div class="toolbar">
-      <input type="file" id="fileInput" multiple hidden>
-      <button type="button" class="pill-btn" id="attachBtn" title="Attach local file (text, code, CSV, DOCX, PDF — stays offline)">Attach file</button>
-      <button type="button" class="pill-btn" id="thinkBtn" aria-pressed="false" title="Toggle model reasoning / thinking">Think</button>
-      <button type="button" class="pill-btn" id="webBtn" aria-pressed="false" title="Toggle opt-in web search">Web</button>
-      <select id="webMode" hidden title="Web search depth">
-        <option value="quick">Quick</option>
-        <option value="deep">Deep</option>
-      </select>
-      <button type="button" class="icon-btn" id="webCfgBtn" title="Configure web search provider">Web setup</button>
-      <span class="hint" id="composerHint">Drop files here · stays offline</span>
+  <div class="history-list" id="historyList"></div>
+</aside>
+<div class="workspace">
+  <header>
+    <button type="button" class="sidebar-toggle" id="sidebarToggle" title="Toggle chat history">☰</button>
+    <h1>Solera</h1>
+    <select id="model" title="Model and strategy"></select>
+    <button id="unload" type="button" hidden title="Unload current model to free RAM">Unload</button>
+    <span class="stats" id="stats">Local · 127.0.0.1</span>
+  </header>
+  <main id="chat">
+    <div class="empty" id="empty">
+      <strong id="emptyTitle">Local MoE chat</strong>
+      <span id="emptyBody">Everything runs on this Mac via <code>/v1/chat/completions</code>. Nothing leaves your machine.</span>
     </div>
-    <form id="form">
-      <textarea id="input" rows="1" placeholder="Message Solera… (Enter to send, Shift+Enter for newline)"></textarea>
-      <button class="stop" id="stop" type="button" hidden>Stop</button>
-      <button class="send" id="send" type="submit">Send</button>
-    </form>
-  </div>
-</footer>
+  </main>
+  <footer>
+    <div class="composer-card">
+      <div class="chips" id="fileChips" hidden></div>
+      <form id="form">
+        <textarea id="input" rows="1" placeholder="Message Solera… (Enter to send, Shift+Enter for newline)"></textarea>
+        <div class="composer-bar">
+          <div class="bar-left">
+            <input type="file" id="fileInput" multiple hidden>
+            <button type="button" class="pill-btn" id="attachBtn" title="Attach local file (text, code, CSV, DOCX, PDF — stays offline)">+ Attach</button>
+            <span class="hint" id="composerHint">Drop files · stays offline</span>
+          </div>
+          <div class="bar-right">
+            <button type="button" class="pill-btn" id="thinkBtn" aria-pressed="false" title="Toggle model reasoning / thinking">Think</button>
+            <div class="web-group">
+              <button type="button" class="pill-btn" id="webBtn" aria-pressed="false" title="Toggle opt-in web search"><span class="dot" id="webDot"></span><span id="webLabel">Web</span></button>
+              <select id="webMode" class="pill-select" hidden title="Web search depth">
+                <option value="quick">Quick</option>
+                <option value="deep">Deep</option>
+              </select>
+              <button type="button" class="pill-btn icon-only" id="webCfgBtn" title="Web search setup">⚙</button>
+            </div>
+            <button class="pill-btn stop" id="stop" type="button" hidden>Stop</button>
+            <button class="pill-btn send" id="send" type="submit">Send</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </footer>
+</div>
 <dialog id="webDialog">
   <h2>Web Search Setup (Opt-in)</h2>
   <p class="note">Web search is off by default. Configure a provider below (saved locally to <code>~/.solera/web.toml</code> with <code>0600</code> permissions) or via <code>SOLERA_WEB_PROVIDER</code>. Attached local files are never sent to search providers.</p>
@@ -196,6 +305,13 @@ BASELINE_HTML = """<!doctype html>
   </div>
 </dialog>
 <script>
+const STORAGE_KEY = "solera.chatHistory.v1";
+const MAX_CHATS = 50;
+
+const sidebar = document.getElementById("sidebar");
+const sidebarToggle = document.getElementById("sidebarToggle");
+const newChatBtn = document.getElementById("newChatBtn");
+const historyList = document.getElementById("historyList");
 const chat = document.getElementById("chat");
 const empty = document.getElementById("empty");
 const emptyTitle = document.getElementById("emptyTitle");
@@ -212,6 +328,8 @@ const attachBtn = document.getElementById("attachBtn");
 const fileChips = document.getElementById("fileChips");
 const thinkBtn = document.getElementById("thinkBtn");
 const webBtn = document.getElementById("webBtn");
+const webDot = document.getElementById("webDot");
+const webLabel = document.getElementById("webLabel");
 const webModeSel = document.getElementById("webMode");
 const webCfgBtn = document.getElementById("webCfgBtn");
 const composerHint = document.getElementById("composerHint");
@@ -223,7 +341,10 @@ const searxField = document.getElementById("searxField");
 const webSearxUrlInput = document.getElementById("webSearxUrl");
 const webDialogErr = document.getElementById("webDialogErr");
 
-let messages = [];
+let chatHistory = [];
+let activeChatId = null;
+let messages = [];      // LLM payload messages ({role, content})
+let entries = [];       // Rich UI timeline entries (user/assistant/notice)
 let attachedFiles = [];
 let controller = null;
 let switching = false;
@@ -234,6 +355,8 @@ let autoScroll = true;
 let thinkEnabled = false;
 let webEnabled = false;
 let webCfg = { configured: false, provider: "", has_api_key: false, searxng_url: "", source: "none" };
+
+if (window.innerWidth < 760) sidebar.classList.add("collapsed");
 
 function isNearBottom() {
   return (chat.scrollHeight - chat.scrollTop - chat.clientHeight) < 40;
@@ -255,6 +378,15 @@ function fmtTokens(n) {
   return n >= 1000 ? ("~" + (n / 1000).toFixed(1) + "k tok") : ("~" + n + " tok");
 }
 
+function fmtTime(ts) {
+  if (!ts) return "";
+  const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diff < 60) return "just now";
+  if (diff < 3600) return Math.floor(diff / 60) + "m ago";
+  if (diff < 86400) return Math.floor(diff / 3600) + "h ago";
+  return new Date(ts).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
 function isSafeHttpUrl(raw) {
   try {
     const u = new URL(raw);
@@ -264,17 +396,207 @@ function isSafeHttpUrl(raw) {
   }
 }
 
+function autoResizeInput() {
+  input.style.height = "auto";
+  input.style.height = Math.min(180, Math.max(36, input.scrollHeight)) + "px";
+}
+input.addEventListener("input", autoResizeInput);
+
+/* --- Local chat history persistence (localStorage, 100% on-device) --- */
+function loadHistoryFromStorage() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) chatHistory = parsed.filter(c => c && c.id && Array.isArray(c.messages));
+  } catch {}
+}
+
+function persistHistory() {
+  chatHistory.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  if (chatHistory.length > MAX_CHATS) chatHistory = chatHistory.slice(0, MAX_CHATS);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(chatHistory));
+      return;
+    } catch {
+      if (attempt === 0) {
+        // Trim bulky inlined <file> text from non-active older chats first
+        for (const c of chatHistory) {
+          if (c.id === activeChatId) continue;
+          c.messages = c.messages.map(m => ({
+            ...m,
+            content: typeof m.content === "string"
+              ? m.content.replace(/<file\\b[^>]*>[\\s\\S]*?<\\/file>/g, "[attached file omitted from archive]")
+              : m.content,
+          }));
+        }
+      } else if (chatHistory.length > 1) {
+        chatHistory.pop();
+      } else {
+        return;
+      }
+    }
+  }
+}
+
+function makeChatTitle(text) {
+  const clean = (text || "").replace(/\\s+/g, " ").trim();
+  return clean.length > 44 ? (clean.slice(0, 44) + "…") : (clean || "New chat");
+}
+
+function saveActiveChat(titleHint = null) {
+  if (!messages.length && !entries.length) return;
+  const now = Date.now();
+  let rec = chatHistory.find(c => c.id === activeChatId);
+  if (!rec) {
+    activeChatId = "chat-" + now + "-" + Math.random().toString(36).slice(2, 7);
+    rec = {
+      id: activeChatId,
+      title: makeChatTitle(titleHint || "New chat"),
+      createdAt: now,
+      updatedAt: now,
+      model: modelSel.value || loadedModelName || "",
+      messages: [],
+      entries: [],
+    };
+    chatHistory.unshift(rec);
+  }
+  rec.updatedAt = now;
+  if (modelSel.value) rec.model = modelSel.value;
+  rec.messages = messages.slice();
+  rec.entries = entries.slice();
+  persistHistory();
+  renderHistoryList();
+}
+
+function renderHistoryList() {
+  historyList.innerHTML = "";
+  if (!chatHistory.length) {
+    const div = document.createElement("div");
+    div.className = "history-empty";
+    div.textContent = "No saved chats yet. Your conversations stay locally in this browser.";
+    historyList.appendChild(div);
+    return;
+  }
+  for (const item of chatHistory) {
+    const row = document.createElement("div");
+    row.className = "history-item" + (item.id === activeChatId ? " active" : "");
+    const meta = document.createElement("div");
+    meta.className = "history-meta";
+    const title = document.createElement("div");
+    title.className = "history-title";
+    title.textContent = item.title || "Untitled chat";
+    const sub = document.createElement("div");
+    sub.className = "history-sub";
+    const mPart = item.model ? baseName(item.model) : "";
+    const tPart = fmtTime(item.updatedAt);
+    sub.textContent = [mPart, tPart].filter(Boolean).join(" · ");
+    meta.appendChild(title);
+    meta.appendChild(sub);
+
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "history-del";
+    del.title = "Delete chat";
+    del.textContent = "×";
+    del.onclick = (e) => {
+      e.stopPropagation();
+      chatHistory = chatHistory.filter(c => c.id !== item.id);
+      persistHistory();
+      if (item.id === activeChatId) {
+        resetConversation();
+        updateControls();
+      }
+      renderHistoryList();
+    };
+
+    row.onclick = () => {
+      if (item.id === activeChatId) return;
+      openChatById(item.id);
+      if (window.innerWidth < 720) sidebar.classList.add("collapsed");
+    };
+    row.appendChild(meta);
+    row.appendChild(del);
+    historyList.appendChild(row);
+  }
+}
+
+function renderSourcesInto(container, sources) {
+  container.innerHTML = "";
+  if (!Array.isArray(sources) || !sources.length) {
+    container.hidden = true;
+    return;
+  }
+  for (const src of sources) {
+    if (!src.url || !isSafeHttpUrl(src.url)) continue;
+    const a = document.createElement("a");
+    a.className = "source-pill";
+    a.href = src.url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.title = src.title || src.url;
+    const span = document.createElement("span");
+    span.textContent = "[" + src.num + "] " + (src.domain || src.title || src.url);
+    a.appendChild(span);
+    container.appendChild(a);
+  }
+  container.hidden = container.children.length === 0;
+}
+
+function openChatById(id) {
+  const rec = chatHistory.find(c => c.id === id);
+  if (!rec) return;
+  chatEpoch += 1;
+  if (controller) controller.abort();
+  controller = null;
+  stopBtn.hidden = true;
+  activeChatId = rec.id;
+  messages = (rec.messages || []).slice();
+  entries = (rec.entries || []).slice();
+  attachedFiles = [];
+  renderFileChips();
+  chat.innerHTML = "";
+  chat.appendChild(empty);
+  empty.hidden = entries.length > 0;
+  for (const ent of entries) {
+    if (ent.kind === "notice") {
+      appendBubble("notice", ent.text, false);
+    } else if (ent.kind === "user") {
+      appendBubble("user", ent.displayText || "", false, ent.files || null);
+    } else if (ent.kind === "assistant") {
+      const ui = createAssistantBubble(false);
+      ui.statusEl.hidden = true;
+      if (ent.reasoning) {
+        ui.thinkDetails.hidden = false;
+        ui.thinkDetails.open = false;
+        ui.thinkSummary.textContent = "Thought";
+        ui.thinkBody.textContent = ent.reasoning;
+      }
+      ui.bodyEl.textContent = ent.content || "";
+      renderSourcesInto(ui.sourcesEl, ent.sources || []);
+    }
+  }
+  autoScroll = true;
+  scrollToBottom(true);
+  renderHistoryList();
+  updateControls();
+}
+
 function resetConversation() {
   chatEpoch += 1;
   if (controller) controller.abort();
   controller = null;
   stopBtn.hidden = true;
+  activeChatId = null;
   messages = [];
+  entries = [];
   attachedFiles = [];
   renderFileChips();
   chat.innerHTML = "";
   chat.appendChild(empty);
   empty.hidden = false;
+  renderHistoryList();
 }
 
 function renderFileChips() {
@@ -283,8 +605,10 @@ function renderFileChips() {
   attachedFiles.forEach((f, idx) => {
     const chip = document.createElement("span");
     chip.className = "chip";
+    chip.title = f.name + " · " + fmtTokens(f.approx_tokens) + (f.truncated ? " (capped)" : "");
     const lbl = document.createElement("span");
-    lbl.textContent = f.name + " · " + fmtTokens(f.approx_tokens) + (f.truncated ? " (capped)" : "");
+    lbl.className = "chip-name";
+    lbl.textContent = f.name + " · " + fmtTokens(f.approx_tokens);
     const rm = document.createElement("button");
     rm.type = "button";
     rm.title = "Remove file";
@@ -309,18 +633,22 @@ function updateControls() {
   if (!webCfg.configured) webEnabled = false;
   webBtn.classList.toggle("active", webEnabled);
   webBtn.setAttribute("aria-pressed", String(webEnabled));
-  webBtn.textContent = webCfg.configured ? ("Web (" + webCfg.provider + ")") : "Web";
+  webDot.className = "dot" + (webEnabled ? " on" : (webCfg.configured ? " ready" : ""));
+  webLabel.textContent = "Web";
+  webBtn.title = webCfg.configured
+    ? ("Web search via " + webCfg.provider + " (" + (webEnabled ? "on" : "off") + ")")
+    : "Configure opt-in web search";
   webModeSel.hidden = !webEnabled;
   composerHint.textContent = webEnabled
-    ? ("Web search active (" + webCfg.provider + ") · local files never leave Mac")
-    : "Drop files here · stays offline";
+    ? ("Web (" + webCfg.provider + ") · local files stay on Mac")
+    : "Drop files · stays offline";
   if (switching) {
     emptyTitle.textContent = "Loading model…";
     emptyBody.textContent = "Streaming core weights into unified memory.";
   } else if (!loadedModelName) {
     emptyTitle.textContent = "Select a model to load";
     emptyBody.textContent = modelSel.options.length > 1
-      ? "Pick any installed model in the top-left menu. Only one model is held in RAM at a time."
+      ? "Pick any installed model in the top menu. Only one model is held in RAM at a time."
       : "No ready models found yet. Run solera pull <model> or pass --models-dir.";
   } else {
     emptyTitle.textContent = "Local MoE chat";
@@ -414,6 +742,7 @@ function appendBubble(role, text, forceScroll = false, files = null) {
     for (const f of files) {
       const tag = document.createElement("span");
       tag.className = "user-file-tag";
+      tag.title = f.name;
       tag.textContent = f.name + " (" + fmtTokens(f.approx_tokens) + ")";
       tagRow.appendChild(tag);
     }
@@ -429,7 +758,7 @@ function appendBubble(role, text, forceScroll = false, files = null) {
   return el;
 }
 
-function createAssistantBubble() {
+function createAssistantBubble(forceScroll = true) {
   if (empty) empty.hidden = true;
   const el = document.createElement("div");
   el.className = "msg assistant";
@@ -457,8 +786,21 @@ function createAssistantBubble() {
   el.appendChild(bodyEl);
   el.appendChild(sourcesEl);
   chat.appendChild(el);
-  scrollToBottom(true);
-  return { el, statusEl, thinkDetails, thinkSummary, thinkBody, bodyEl, sourcesEl };
+  if (forceScroll) scrollToBottom(true);
+
+  const ui = {
+    el, statusEl, thinkDetails, thinkSummary, thinkBody, bodyEl, sourcesEl,
+    thinkAutoScroll: true,
+  };
+  thinkBody.addEventListener("scroll", () => {
+    ui.thinkAutoScroll = (thinkBody.scrollHeight - thinkBody.scrollTop - thinkBody.clientHeight) < 32;
+  });
+  thinkDetails.addEventListener("toggle", () => {
+    if (thinkDetails.open && ui.thinkAutoScroll) {
+      thinkBody.scrollTop = thinkBody.scrollHeight;
+    }
+  });
+  return ui;
 }
 
 function fileToBase64(file) {
@@ -492,6 +834,13 @@ async function handleFiles(fileList) {
     }
   }
 }
+
+sidebarToggle.onclick = () => sidebar.classList.toggle("collapsed");
+newChatBtn.onclick = () => {
+  resetConversation();
+  updateControls();
+  input.focus();
+};
 
 attachBtn.onclick = () => fileInput.click();
 fileInput.onchange = async () => {
@@ -576,7 +925,6 @@ modelSel.addEventListener("change", async () => {
   const nextBase = baseName(chosen);
   const changingModel = nextBase !== loadedModelName;
   switching = true;
-  if (changingModel && messages.length) resetConversation();
   statsEl.textContent = changingModel ? ("Loading " + nextBase + "…") : ("Switching to " + chosen + "…");
   updateControls();
   try {
@@ -592,8 +940,14 @@ modelSel.addEventListener("change", async () => {
     }
     const s = await res.json();
     loadedModelName = s.model ? baseName(s.model) : nextBase;
+    if (changingModel && messages.length) {
+      const note = "Switched model to " + chosen + " (chat context retained)";
+      entries.push({ kind: "notice", text: note });
+      appendBubble("notice", note, true);
+      saveActiveChat();
+    }
   } catch (err) {
-    appendBubble("error", "Could not load " + chosen + ": " + (err.message || err));
+    appendBubble("error", "Could not load " + chosen + ": " + (err.message || err), true);
   } finally {
     switching = false;
     await refreshMeta();
@@ -608,19 +962,19 @@ unloadBtn.addEventListener("click", async () => {
   try {
     await fetch("/v1/models/unload", { method: "POST" });
     loadedModelName = null;
-    resetConversation();
+    if (messages.length) {
+      const note = "Model unloaded (chat context retained)";
+      entries.push({ kind: "notice", text: note });
+      appendBubble("notice", note, true);
+      saveActiveChat();
+    }
   } catch (err) {
-    appendBubble("error", "Unload failed: " + (err.message || err));
+    appendBubble("error", "Unload failed: " + (err.message || err), true);
   } finally {
     switching = false;
     await refreshMeta();
   }
 });
-
-document.getElementById("clear").onclick = () => {
-  resetConversation();
-  updateControls();
-};
 
 stopBtn.onclick = () => { if (controller) controller.abort(); };
 
@@ -636,9 +990,11 @@ form.addEventListener("submit", async (e) => {
   const text = input.value.trim();
   if ((!text && !attachedFiles.length) || controller || switching || !modelSel.value) return;
   const filesForTurn = attachedFiles.slice();
+  const fileMeta = filesForTurn.map(f => ({ name: f.name, approx_tokens: f.approx_tokens }));
   attachedFiles = [];
   renderFileChips();
   input.value = "";
+  autoResizeInput();
   const epoch = chatEpoch;
   autoScroll = true;
 
@@ -647,12 +1003,16 @@ form.addEventListener("submit", async (e) => {
     const blocks = filesForTurn.map(f => '<file name="' + f.name + '">\\n' + f.text + '\\n</file>');
     promptContent = blocks.join("\\n\\n") + (text ? ("\\n\\n" + text) : "\\n\\nSummarize and inspect the attached file(s).");
   }
+  const displayUserText = text || ("Inspect " + filesForTurn.map(f => f.name).join(", "));
   messages.push({ role: "user", content: promptContent });
-  appendBubble("user", text || "Inspect attached file(s)", true, filesForTurn);
+  entries.push({ kind: "user", displayText: displayUserText, files: fileMeta });
+  appendBubble("user", displayUserText, true, fileMeta);
+  saveActiveChat(displayUserText);
 
-  const ui = createAssistantBubble();
+  const ui = createAssistantBubble(true);
   let replyText = "";
   let reasoningText = "";
+  let turnSources = [];
   const ctrl = new AbortController();
   controller = ctrl;
   stopBtn.hidden = false;
@@ -700,25 +1060,18 @@ form.addEventListener("submit", async (e) => {
           scrollToBottom();
         }
         if (Array.isArray(obj.solera_sources) && obj.solera_sources.length && epoch === chatEpoch) {
-          ui.sourcesEl.innerHTML = "";
-          for (const src of obj.solera_sources) {
-            if (!src.url || !isSafeHttpUrl(src.url)) continue;
-            const a = document.createElement("a");
-            a.className = "source-pill";
-            a.href = src.url;
-            a.target = "_blank";
-            a.rel = "noopener noreferrer";
-            a.title = src.title || src.url;
-            a.textContent = "[" + src.num + "] " + (src.domain || src.title || src.url);
-            ui.sourcesEl.appendChild(a);
-          }
-          ui.sourcesEl.hidden = ui.sourcesEl.children.length === 0;
+          turnSources = obj.solera_sources;
+          renderSourcesInto(ui.sourcesEl, turnSources);
+          scrollToBottom();
         }
         const d = obj.choices?.[0]?.delta;
         if (d && d.reasoning_content && epoch === chatEpoch) {
           reasoningText += d.reasoning_content;
           ui.thinkDetails.hidden = false;
           ui.thinkBody.textContent = reasoningText;
+          if (ui.thinkDetails.open && ui.thinkAutoScroll) {
+            ui.thinkBody.scrollTop = ui.thinkBody.scrollHeight;
+          }
           if (!replyText) ui.bodyEl.textContent = "";
           scrollToBottom();
         }
@@ -738,14 +1091,19 @@ form.addEventListener("submit", async (e) => {
       ui.statusEl.hidden = true;
       if (!replyText && !reasoningText) ui.bodyEl.textContent = "";
       messages.push({ role: "assistant", content: replyText });
+      entries.push({ kind: "assistant", content: replyText, reasoning: reasoningText, sources: turnSources });
+      saveActiveChat();
     }
   } catch (err) {
     if (epoch !== chatEpoch) return;
     if (err.name !== "AbortError") {
       ui.el.className = "msg error";
       ui.el.textContent = String(err.message || err);
-    } else if (replyText) {
+    } else if (replyText || reasoningText) {
+      if (reasoningText) ui.thinkSummary.textContent = "Thought";
       messages.push({ role: "assistant", content: replyText });
+      entries.push({ kind: "assistant", content: replyText, reasoning: reasoningText, sources: turnSources });
+      saveActiveChat();
     }
   } finally {
     if (epoch === chatEpoch) {
@@ -757,6 +1115,8 @@ form.addEventListener("submit", async (e) => {
   }
 });
 
+loadHistoryFromStorage();
+renderHistoryList();
 refreshMeta();
 refreshWebConfig();
 setInterval(refreshMeta, 5000);

@@ -411,8 +411,12 @@ def _test_webui_invariants():
     for needle in (
         "/v1/files/extract", "/v1/web/config", "reasoning_content",
         "solera_status", "solera_sources", "webDialog", "thinkBtn", "attachBtn",
+        "thinkAutoScroll", "chatHistory", "localStorage", "historyList", "bar-right",
     ):
         assert needle in BASELINE_HTML, f"missing {needle!r} in BASELINE_HTML"
+    # Switching models must retain chat context rather than calling resetConversation()
+    sel_block = BASELINE_HTML.split('modelSel.addEventListener("change"', 1)[1].split("unloadBtn.addEventListener", 1)[0]
+    assert "resetConversation" not in sel_block, "switching models should retain chat context"
 
 
 def main():
