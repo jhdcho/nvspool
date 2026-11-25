@@ -1034,7 +1034,7 @@ function syncWebDialogFields() {
 
 function openWebDialog() {
   webDialogErr.hidden = true;
-  const ctxVal = activeContext || 131072;
+  const ctxVal = activeContext || 65536;
   const presets = ["32768", "65536", "131072", "262144"];
   if (presets.includes(String(ctxVal))) {
     contextPresetSel.value = String(ctxVal);

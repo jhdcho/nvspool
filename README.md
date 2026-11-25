@@ -195,7 +195,7 @@ see what a running server holds and what its last request did, run `uv run soler
 | `<profile>:<strategy>` | Choose the strategy (see the model table) |
 | `--ram-gb N` | Memory tier; it must be one the model has |
 | `--cap N` | Experts per layer in the pool, overriding the tier |
-| `--context N` | Prompt plus reply limit in tokens (default from the profile: 131072) |
+| `--context N` | Prompt plus reply limit in tokens (default from the profile: 65536) |
 | `--storage fast\|shared`, `--from`, `--store-dir`, `--side` | See [Get a model](#get-a-model) |
 
 `uv run solera --help` lists every command.

@@ -415,10 +415,10 @@ def _test_context_length():
     from solera import serve as serve_mod
     from solera.profile import resolve, validate_context
 
-    # 1. Profile defaults and --context override
+    # 1. Profile defaults (64K across all profiles) and --context override
     for name in ("qwen36-35b", "gemma4-26b", "glm47-flash"):
-        assert resolve(name).context == 131072, (name, resolve(name).context)
-    assert resolve("qwen36-35b", context=65536).context == 65536
+        assert resolve(name).context == 65536, (name, resolve(name).context)
+    assert resolve("qwen36-35b", context=131072).context == 131072
     assert resolve("gemma4-26b", context=262144).context == 262144
 
     # 2. Strict validation (rejects 0, negative, booleans, strings, floats)
