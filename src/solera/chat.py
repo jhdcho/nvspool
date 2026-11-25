@@ -314,9 +314,35 @@ class Engine:
                                                    "total_tokens": len(ids) + len(out)},
                 "stats": self.last}
 
+    def close(self):
+        """Release prefix cache, path-C slot tensors, model weights, and expert store resources."""
+        import gc
+        if getattr(self, "session", None) is not None:
+            self.session.clear_prefix()
+        rt = getattr(self, "rt", None)
+        if rt is not None:
+            for p in getattr(rt, "pooled", {}).values():
+                if hasattr(p, "release"):
+                    p.release()
+            store = getattr(rt, "store", None)
+            if store is not None and hasattr(store, "close"):
+                store.close()
+            if hasattr(rt, "pooled"):
+                rt.pooled.clear()
+            if hasattr(rt, "blocks"):
+                rt.blocks.clear()
+            rt.model = None
+            rt.tokenizer = None
+        self.session = None
+        self.rt = None
+        self.tok = None
+        gc.collect()
+        mx.clear_cache()
+
     def status(self):
         fp = rusage()
-        return {"model": f"{self.p.name}:{self.strategy}", "strategy": self.strategy, "cap": self.p.cap,
+        return {"model": f"{self.p.name}:{self.strategy}", "name": self.p.name, "strategy": self.strategy,
+                "ram_gb": self.p.ram_gb, "cap": self.p.cap,
                 "path": self.p.path, "context": self.p.context, "requests": self.requests,
                 "uptime_s": time.time() - self.started,
                 "phys_footprint_gb": fp["phys_footprint"] / 1e9, "peak_phys_footprint_gb": fp["peak_phys_footprint"] / 1e9,
@@ -327,6 +353,13 @@ class Engine:
 
 def format_stats(s):
     """One block of text for /stats and `ps`."""
+    if not s.get("model"):
+        state = f"loading {s['loading']}" if s.get("loading") else "none loaded"
+        avail = ", ".join(s.get("available_models") or ()) or "none"
+        lines = [f"model ({state})  available: {avail}",
+                 f"memory {s.get('phys_footprint_gb', 0.0):.2f} GB in use (peak {s.get('peak_phys_footprint_gb', 0.0):.2f} GB), "
+                 f"MLX {s.get('mx_active_gb', 0.0):.2f} GB"]
+        return "\n".join(lines)
     lines = [f"model {s['model']}  cap {s['cap']}  path {s['path']}  requests {s.get('requests', '-')}",
              f"memory {s['phys_footprint_gb']:.2f} GB in use (peak {s['peak_phys_footprint_gb']:.2f} GB), "
              f"MLX {s['mx_active_gb']:.2f} GB, pool {s.get('pool_experts', '-')} experts"]
