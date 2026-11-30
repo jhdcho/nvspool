@@ -410,13 +410,184 @@ def _test_web_and_server():
                     os.environ[k] = v
 
 
+def _test_context_length():
+    from solera import chat as chat_mod
+    from solera import serve as serve_mod
+    from solera.profile import resolve, validate_context
+
+    # 1. Profile defaults (64K across all profiles) and --context override
+    for name in ("qwen36-35b", "gemma4-26b", "glm47-flash"):
+        assert resolve(name).context == 65536, (name, resolve(name).context)
+    assert resolve("qwen36-35b", context=131072).context == 131072
+    assert resolve("gemma4-26b", context=262144).context == 262144
+
+    # 2. Strict validation (rejects 0, negative, booleans, strings, floats)
+    for bad in (0, -1, -32768, True, False, "65536", 65536.0):
+        try:
+            validate_context(bad)
+            raise AssertionError(f"expected ValueError for {bad!r}")
+        except ValueError:
+            pass
+        try:
+            resolve("qwen36-35b", context=bad)
+            raise AssertionError(f"expected ValueError from resolve for {bad!r}")
+        except ValueError:
+            pass
+
+    # 3. Engine.complete enforces p.context and Engine.set_context raises it live with zero reload
+    class Tok10:
+        chat_template = ""
+        tool_call_start = None
+        tool_call_end = None
+        tool_parser = None
+        class _D:
+            text = "ok"
+            def reset(self): self.text = ""
+            def add_token(self, _): self.text += "ok"
+            def finalize(self): pass
+        detokenizer = _D()
+        def get_vocab(self): return {}
+        def apply_chat_template(self, msgs, add_generation_prompt=True, tokenize=True, **kw):
+            return list(range(10)) if add_generation_prompt else list(range(8))
+
+    class Sess10:
+        prefix = None
+        def generate(self, ids, max_new, on_token=None, **kw):
+            if on_token:
+                on_token([1])
+            return [1], {"reused_tokens": 0, "prefilled_tokens": len(ids), "prefill_seconds": 0.01,
+                         "prefill_tok_s": 1000.0, "time_to_first_token": 0.01, "decode_tok_s": 50.0, "stopped": False}
+
+    eng = Engine.__new__(Engine)
+    eng.p = Profile(name="qwen36-35b", packed="/tmp/x", strategies=("exact", "top4"), context=8)
+    eng.tok = Tok10()
+    eng.strategy = "top4"
+    eng.session = Sess10()
+    eng.rt = type("RT", (), {
+        "policy": type("P", (), {"set_strategy": lambda self, s: None})(),
+        "prefetch_k": 0, "store": type("S", (), {"ledger": []})(),
+        "request_stats": lambda self: {
+            "mb_per_reply_token": 0.0, "bytes_prompt": 0.0,
+            "waiting_layers_per_token": 0.0, "picks_missing_share": 0.0, "peak_pool": 0,
+        },
+    })()
+    eng._text_setup()
+    eng.last = None
+    eng.requests = 0
+    eng.started = 0.0
+
+    try:
+        eng.complete([{"role": "user", "content": "hi"}])
+        raise AssertionError("prompt of 10 tokens should fail with context=8")
+    except ValueError as err:
+        assert "context limit is 8" in str(err), err
+
+    eng.set_context(16)
+    res = eng.complete([{"role": "user", "content": "hi"}])
+    assert res["content"] == "ok" and res["usage"]["prompt_tokens"] == 10
+    assert "context 16" in chat_mod.format_stats({"model": "qwen36-35b:top4", "cap": 71, "path": "C",
+                                                  "context": 16, "phys_footprint_gb": 5.0,
+                                                  "peak_phys_footprint_gb": 5.0, "mx_active_gb": 4.0})
+
+    # 4. Wrapper mode + live switching + live context update via POST /v1/models/load (zero reload)
+    events = []
+    cat = {
+        "qwen36-35b": {"name": "qwen36-35b", "store": "/tmp/q", "storage": "fast",
+                       "default_strategy": "top4", "strategies": ["exact", "top4"],
+                       "model_names": ["qwen36-35b:top4", "qwen36-35b:exact"],
+                       "ram_gb": 10, "tiers": [10, 15], "size_gb": 20.4},
+        "gemma4-26b": {"name": "gemma4-26b", "store": "/tmp/g", "storage": "fast",
+                       "default_strategy": "top4", "strategies": ["exact", "top4"],
+                       "model_names": ["gemma4-26b:top4", "gemma4-26b:exact"],
+                       "ram_gb": 10, "tiers": [6, 8, 10], "size_gb": 15.3},
+    }
+
+    class CtxFakeEngine:
+        def __init__(self, name, strategy, context=131072):
+            self.p = Profile(name=name, packed=cat[name]["store"], strategy=strategy,
+                             strategies=tuple(cat[name]["strategies"]), ram_gb=10, context=context)
+            self.strategy = strategy
+            self.started = 100
+            self.tool_parser = None
+            self.tok = type("T", (), {"tool_parser": None})()
+            events.append(f"open:{name}:{context}")
+
+        def set_strategy(self, s):
+            self.strategy = s
+
+        def set_context(self, ctx):
+            self.p.context = validate_context(ctx)
+            events.append(f"ctx:{self.p.name}:{self.p.context}")
+
+        def status(self):
+            return {"model": f"{self.p.name}:{self.strategy}", "name": self.p.name,
+                    "strategy": self.strategy, "ram_gb": 10, "cap": 71, "path": "C",
+                    "context": self.p.context, "requests": 0, "uptime_s": 1.0,
+                    "phys_footprint_gb": 5.0, "peak_phys_footprint_gb": 5.0,
+                    "mx_active_gb": 4.0, "pool_experts": 10, "last_request": None}
+
+        def close(self):
+            events.append(f"close:{self.p.name}")
+
+    def open_fn(name, strategy=None, ram_gb=None, context=None):
+        return CtxFakeEngine(name, strategy or "top4", context=context or 131072)
+
+    w = Worker(make_engine=None, catalog=cat, open_model=open_fn, default_context=65536)
+    w.start()
+    w.ready.wait()
+    try:
+        app = create_app(w)
+        routes = {(m, getattr(r, "path", None)): r.endpoint
+                  for r in app.routes for m in getattr(r, "methods", ())}
+
+        # Idle wrapper mode reports default_context
+        assert routes[("GET", "/stats")]()["context"] == 65536
+
+        # First load inherits default_context=65536
+        st1 = asyncio.run(routes[("POST", "/v1/models/load")](FakeReq({"model": "qwen36-35b:top4"})))
+        assert st1["context"] == 65536 and events == ["open:qwen36-35b:65536", "ctx:qwen36-35b:65536"], (st1, events)
+
+        # Live context-only update (omitting model) -> zero close/open reload!
+        st2 = asyncio.run(routes[("POST", "/v1/models/load")](FakeReq({"context": 98304})))
+        assert st2["context"] == 98304 and events[-1] == "ctx:qwen36-35b:98304"
+        assert "close:qwen36-35b" not in events, events
+
+        # Switching to gemma4-26b carries over the updated default_context=98304
+        st3 = asyncio.run(routes[("POST", "/v1/models/load")](FakeReq({"model": "gemma4-26b:top4"})))
+        assert st3["context"] == 98304 and "open:gemma4-26b:98304" in events, (st3, events)
+
+        # Same-model load with explicit context updates in place (zero reload)
+        n_before = len(events)
+        st4 = asyncio.run(routes[("POST", "/v1/models/load")](FakeReq({"model": "gemma4-26b:top4", "context": 262144})))
+        assert st4["context"] == 262144 and events[n_before:] == ["ctx:gemma4-26b:262144"], (st4, events)
+
+        # Invalid context values return HTTP 400
+        for bad_ctx in (0, -100, True, "128k"):
+            resp = asyncio.run(routes[("POST", "/v1/models/load")](FakeReq({"context": bad_ctx})))
+            assert resp.status_code == 400, (bad_ctx, resp.status_code)
+    finally:
+        w.submit(None)
+        w.join(timeout=2)
+
+    # 5. CLI --context rejects non-positive values in both `run` and `serve`
+    for fn, argv in (
+        (chat_mod.main, ["qwen36-35b", "--context", "0"]),
+        (serve_mod.main, ["--lazy", "--context", "-5"]),
+    ):
+        try:
+            fn(argv)
+            raise AssertionError(f"expected SystemExit for {argv}")
+        except SystemExit as e:
+            assert e.code == 2, (argv, e.code)
+
+
 def _test_webui_invariants():
     assert "http://" not in BASELINE_HTML and "https://" not in BASELINE_HTML
     for needle in (
         "/v1/files/extract", "/v1/web/config", "reasoning_content",
         "solera_status", "solera_sources", "solera_stats", "webDialog", "thinkBtn", "attachBtn",
         "thinkAutoScroll", "chatHistory", "localStorage", "historyList", "bar-right",
-        "Prefill:", "Decode:",
+        "Prefill:", "Decode:", "contextPreset", "contextCustom",
     ):
         assert needle in BASELINE_HTML, f"missing {needle!r} in BASELINE_HTML"
     # Switching models must retain chat context rather than calling resetConversation()
@@ -428,6 +599,7 @@ def main():
     _test_reasoning_parser()
     _test_files()
     _test_web_and_server()
+    _test_context_length()
     _test_webui_invariants()
     print("test_capabilities: all passed")
 
