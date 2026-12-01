@@ -13,6 +13,18 @@ Status: 0.1, in development. Apple silicon only. Built on MLX 0.32.2 and mlx-lm 
 match the benchmark runs). Tested on an M4 Max with 36 GB. 16 GB is the intended minimum but hasn't
 been tested yet.
 
+## Background
+
+I built Solera on a 36 GB MacBook Pro. 36 GB is enough to load a 20–35B model by itself, but not
+enough to keep it resident alongside the rest of a normal dev environment — containers, an IDE,
+browsers, and build tools all fighting for the same unified memory. On 16 GB or 24 GB Macs, models
+in the 20–40B range either won't fit at all or are risky to run without pushing the machine into
+heavy swap.
+
+Because sparse MoE models only use a small slice of their parameters on each token, keeping the
+always-used weights plus a capped expert pool in RAM and streaming the rest from the SSD lets a
+26B–35B model stay inside 6–10 GB while leaving the rest of the machine usable.
+
 ## What it costs
 
 Qwen3.6-35B-A3B, 4-bit, on 50-item subsets with thinking off and greedy decoding, on an M4 Max
