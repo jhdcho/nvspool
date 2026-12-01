@@ -1,36 +1,40 @@
 # solera-llm
 
-Solera runs mixture-of-experts (MoE) language models on Apple silicon Macs that don't have enough
-RAM to hold the whole model. The weights every token uses stay in memory. The experts stay on the
-SSD, and each layer keeps a fixed-size pool of them in RAM. Qwen3.6-35B-A3B, 20 GB in RAM with
-stock mlx-lm, peaks at 7.6–8.0 GB this way.
+Solera runs mixture-of-experts (MoE) language models on Apple silicon Macs without holding the
+whole model in RAM. The weights every token uses stay in memory; routed experts stay on the SSD
+behind a fixed-size per-layer pool in RAM. Qwen3.6-35B-A3B (20.4 GB in RAM with stock mlx-lm)
+peaks at 7.6–8.0 GB on short prompts and 8.3 GB at 20k context.
 
 You can use it three ways: as an OpenAI-compatible server on `127.0.0.1:11500` (for OpenCode, Cline,
-Continue, Open WebUI or any OpenAI SDK), as a browser chat app served from the same port, or as a
-terminal chat.
+Continue, Open WebUI or any OpenAI SDK), as an offline browser chat app served from the same port,
+or as a terminal chat.
 
 Status: 0.1, in development. Apple silicon only. Built on MLX 0.32.2 and mlx-lm 0.31.3 (pinned to
-match the benchmark runs). Tested on an M4 Max with 36 GB. 16 GB is the intended minimum but hasn't
+match the benchmark runs). Tested on an M4 Max with 36 GB; 16 GB is the intended minimum and hasn't
 been tested yet.
 
 ## Background
 
-I built Solera on a 36 GB MacBook Pro. 36 GB is enough to load a 20–35B model by itself, but not
-enough to keep it resident alongside the rest of a normal dev environment — containers, an IDE,
-browsers, and build tools all fighting for the same unified memory. On 16 GB or 24 GB Macs, models
-in the 20–40B range either won't fit at all or are risky to run without pushing the machine into
-heavy swap.
+A 32 GB or 36 GB Mac has enough unified memory to load a 20–35B model by itself, but not enough to
+keep it resident alongside containers, an IDE, browsers and build tools. On a 16 GB or 24 GB Mac,
+models in the 20–40B range either won't fit at all or push the machine into OOM / aggressive
+paging.
 
-Because sparse MoE models only use a small slice of their parameters on each token, keeping the
-always-used weights plus a capped expert pool in RAM and streaming the rest from the SSD lets a
-26B–35B model stay inside 6–10 GB while leaving the rest of the machine usable.
+Sparse MoE models only use a small fraction of their parameters on any given token (for example,
+Qwen3.6-35B-A3B activates 8 of 256 experts per layer). Keeping the always-used weights plus a
+capped pool of hot experts in RAM — and streaming the rest from SSD with the OS page cache bypassed
+— lets a 26B–35B model run in 6–10 GB while leaving the rest of the Mac usable.
 
-## What it costs
+## Benchmarks
 
-Qwen3.6-35B-A3B, 4-bit, on 50-item subsets with thinking off and greedy decoding, on an M4 Max
-(36 GB) with the model on the internal SSD:
+All numbers measured on an M4 Max (36 GB, internal SSD), 4-bit MLX checkpoints, thinking off,
+greedy decoding.
 
-| | Whole model in RAM (mlx-lm) | Solera, 10 GB tier |
+### Short-context accuracy & speed (Qwen3.6-35B-A3B, 10 GB tier)
+
+50-item subsets (`top4` with decode prefetch `k=4`):
+
+| | Whole model in RAM (mlx-lm) | Solera, 10 GB tier (`top4`) |
 |---|---:|---:|
 | Peak memory | 20.3–20.8 GB | 7.6–8.0 GB |
 | Decode | ~110 tok/s | 24–31 tok/s |
@@ -40,16 +44,44 @@ Qwen3.6-35B-A3B, 4-bit, on 50-item subsets with thinking off and greedy decoding
 | MATH-500 | 48 / 50 | 48 / 50 |
 | MMLU-Pro | 44 / 50 | 39 / 50 |
 
-With 50 items, one item is 2 points. MMLU-Pro is the only gap larger than 2 items. Two runs of the
-whole model already differ by 2 items on it, and a larger run is planned. On the full sets, with
-the pool simulated, `top4` is at most 1.7 points below the whole model on any of the four benchmarks
-(MMLU-Pro, 84.0% against 85.7%). Those results, plus Gemma 4, GLM-4.7-Flash and fast-vs-shared
-storage measurements, are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+With 50 items, one item is 2 points; two runs of the whole model already differ by 2 items on
+MMLU-Pro. On the full benchmark sets (pool simulated at cap 71), `top4` is at most 1.7 points below
+the whole model on any of the four benchmarks (MMLU-Pro: 84.0% vs 85.7%; HumanEval+: 91.5% vs
+91.5%; MATH-500: 97.0% vs 96.0%; IFEval: 84.5% vs 81.5%).
 
-If the whole model fits in your RAM with room to spare, plain mlx-lm is about 4× faster. Solera is
-for when it doesn't fit.
+### Context-length scaling (Qwen3.6-35B-A3B, 10 GB tier vs whole model)
 
-## Models
+| Prompt length | Whole model prefill | Solera prefill | Whole model decode | Solera decode | Whole model peak RAM | Solera peak RAM |
+|---|---:|---:|---:|---:|---:|---:|
+| Short (~170–500 tok) | 550–994 tok/s (0.1–0.2 s) | 27–70 tok/s (2.1–3.4 s) | ~110 tok/s | 24–31 tok/s | 20.3–20.8 GB | **7.6–8.0 GB** |
+| Medium (20k tokens) | 618 tok/s (32.4 s) | **800 tok/s (25.0 s)** | 67.3 tok/s | 21.0 tok/s¹ | 30.2 GB | **8.3 GB** |
+| Long (65k tokens) | —² | **500 tok/s (131.3 s)** | —² | 22.4 tok/s¹ | —² | **9.8 GB** |
+| Very long (131k tokens) | —² | **300 tok/s (442.1 s)** | —² | 16.9 tok/s¹ | —² | **12.2 GB** |
+
+¹ Measured prior to decode prefetch `k=4`. Medium prompts hit higher prefill tok/s than short
+prompts because layer-major prefill spreads one fixed SSD pass over more tokens.
+² Stock `mlx-lm` already reached 30.2 GB OS peak at 20k on the 36 GB Mac, leaving no headroom to
+run 65k/131k resident without heavy swap.
+
+### All three models at 20k context (Solera 10 GB tier vs whole model)
+
+| Model (20k prompt) | Whole model prefill | Solera prefill | Whole model decode | Solera decode | Whole model peak RAM | Solera peak RAM |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen3.6-35B-A3B (`top4`) | 618 tok/s (32.4 s) | **800 tok/s (25.0 s)** | 67.3 tok/s | 21.0 tok/s | 30.2 GB | **8.3 GB** |
+| Gemma 4 26B-A4B (`top4`) | 1,070 tok/s (19.0 s) | 717 tok/s (28.4 s) | 77.7 tok/s | 32.3 tok/s | 19.3 GB | **9.4 GB** |
+| GLM-4.7-Flash (`top2`) | 457 tok/s (44.0 s) | 340 tok/s (59.2 s) | 43.0 tok/s | 15.0 tok/s | 26.0 GB | **8.9 GB** |
+
+On short prompts, **Gemma 4 26B-A4B (`top4`)** also offers smaller tiers: 36–38 tok/s at 10 GB,
+23–26 tok/s at 8 GB, and 17 tok/s at the **6 GB tier** (useful on 16 GB Macs). **GLM-4.7-Flash**
+decodes at 14–20 tok/s (`top2`) or 9–13 tok/s (`exact`, identical output to the whole model).
+
+Full tables (including fast-vs-shared storage speedups) are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+If you're dedicating the whole machine to inference and the model fits in RAM with room to spare,
+plain mlx-lm is about 4× faster. Solera is for when it doesn't fit — or when you need RAM left over
+for containers, IDEs and the rest of your dev stack.
+
+## Models & strategies
 
 | Profile | Checkpoint | Size | Tiers (GB) | Strategies (default first) |
 |---|---|---:|---|---|
@@ -57,17 +89,37 @@ for when it doesn't fit.
 | `gemma4-26b` | `mlx-community/gemma-4-26b-a4b-it-4bit` | 15.3 GB | 6, 8, 10 | `top4`, `exact` |
 | `glm47-flash` | `mlx-community/GLM-4.7-Flash-4bit` | 16.9 GB | 10 | `top2`, `exact` |
 
-The default tier is 10 GB. Profiles live in [src/solera/profiles.toml](src/solera/profiles.toml).
-Each model keeps its own licence (Qwen3.6: Apache-2.0; GLM-4.7-Flash: MIT; Gemma 4: see its model
-card).
+The default tier is 10 GB and the default context limit is 65,536 (64K). All profiles are
+**text-only** (vision towers are skipped; image inputs return HTTP 400). Profiles live in
+[src/solera/profiles.toml](src/solera/profiles.toml). Each model keeps its own licence (Qwen3.6:
+Apache-2.0; GLM-4.7-Flash: MIT; Gemma 4: see its model card).
 
-## Install
+### What the strategies (`top4`, `top2`, `top6`, `exact`, `fill71`) mean
 
-Solera isn't on PyPI yet. Install from a clone with [uv](https://docs.astral.sh/uv/):
+You pick a strategy by appending a tag to the model name (e.g. `qwen36-35b:exact`,
+`glm47-flash:top2`). Prompt prefill always runs `exact`; strategies only control what happens
+during reply token generation when a router-picked expert isn't in the RAM pool:
+
+- **`exact`**: Reads every missing router pick from SSD. Output matches stock mlx-lm token for
+  token, at slower decode speed (e.g. ~15–18 tok/s on Qwen3.6 10 GB; 9–13 tok/s on GLM-4.7-Flash).
+- **`top4` / `top6` / `top2` (`topN`, default)**: Only reads missing experts among the router's
+  highest-scoring *N* picks (default reads half: 4 of 8 for Qwen3.6 / Gemma 4, 2 of 4 for
+  GLM-4.7-Flash). Any lower-ranked miss is substituted with the best-scoring expert already in the
+  RAM pool, and routing weights are computed over the experts actually used. Cuts SSD reads roughly
+  in half for ~1.5–1.7× faster decode with minimal accuracy delta (see Benchmarks).
+- **`fill71`** *(Qwen3.6 only)*: Reads missing picks until the pool has been claimed within a
+  32-token window, then decodes strictly from resident experts.
+
+## Install & quick start
+
+**Requirements:** Apple silicon Mac (macOS), Python 3.12–3.14, [uv](https://docs.astral.sh/uv/),
+and an NVMe SSD (internal or fast external USB-C; slow drives bottleneck decode).
 
 ```bash
 git clone https://github.com/jhdcho/solera-llm && cd solera-llm
 uv sync --extra serve
+uv run solera pull qwen36-35b
+uv run solera app qwen36-35b
 ```
 
 `--extra serve` installs FastAPI and uvicorn, which `serve` and `app` need. `run` works without
@@ -153,9 +205,10 @@ uv run solera app qwen36-35b    # loads qwen36-35b first
 
 This starts the server and opens `http://127.0.0.1:11500/`. The page has:
 
-- A model, strategy and context picker. Switching unloads the current model before loading the
-  next, so only one is ever in RAM. Unload frees it entirely.
-- A thinking toggle, with the reasoning streamed into a collapsible block.
+- Model & strategy switcher in the header, plus live context-length control in Settings. Switching
+  unloads the current model before loading the next, so only one is ever in RAM; Unload frees it
+  entirely. Chat context is kept when switching models.
+- A Think toggle (`Off` by default), streaming reasoning into a collapsible block.
 - File attachments: text, code, CSV, JSON, Markdown, HTML, DOCX/RTF and PDF (extracted locally
   using macOS `textutil` / `PDFKit`, or optional `pypdf` / `pdftotext`, and never saved to disk).
 - Optional web search, off by default. Bring your own Brave, Tavily or Exa key, or a SearXNG URL,
@@ -163,7 +216,8 @@ This starts the server and opens `http://127.0.0.1:11500/`. The page has:
   `~/.solera/web.toml`, mode 0600) or with `SOLERA_WEB_PROVIDER`, `SOLERA_WEB_API_KEY` and
   `SOLERA_SEARXNG_URL`. Attached files are never sent to the search provider. Nothing else leaves
   the machine.
-- Chat history kept in the browser, and prefill and decode tok/s for each reply.
+- Local chat history sidebar (stored in browser `localStorage`) and per-reply prefill and decode
+  tok/s stats.
 
 ### Server
 
@@ -173,7 +227,8 @@ uv run solera serve --lazy --models-dir /Volumes/External/solera-models
 ```
 
 The server listens on `127.0.0.1:11500` by default; set `--host` and `--port` to change it. It
-handles one request at a time with one model in RAM. To connect a client, use:
+handles one request at a time with one model in RAM. To connect OpenCode, Cline, Continue, Open
+WebUI or any OpenAI SDK:
 
 - Base URL: `http://127.0.0.1:11500/v1`
 - API key: any string
@@ -187,27 +242,30 @@ curl http://127.0.0.1:11500/v1/chat/completions \
 
 Endpoints:
 
-- `POST /v1/chat/completions`: streaming, tool calls, `reasoning_content`.
+- `POST /v1/chat/completions`: streaming SSE, tool calls, and optional `thinking` (`false` by
+  default), `reasoning_effort`, `web` (`false` by default) and `web_mode` (`"quick"` | `"deep"`).
 - `GET /v1/models`: every `model:strategy` ready on disk.
 - `POST /v1/models/load`: takes `{"model": "...", "ram_gb": 8, "context": 65536}`; `ram_gb` and
   `context` are optional, and `{"context": N}` alone changes the context limit without reloading
   weights.
 - `POST /v1/models/unload`.
+- `POST /v1/files/extract` (offline local text extraction) and `GET`/`POST /v1/web/config`.
 - `GET /stats`.
 
-With no model argument, or with `--lazy`, the server starts with nothing loaded and loads a model
-on the first `/v1/models/load` or chat request that names one. `--models-dir DIR` (repeatable)
-adds a directory to search for ready copies, named `<profile>` (fast) or `<profile>-shared`. To
-see what a running server holds and what its last request did, run `uv run solera ps`.
+With no model argument, or with `--lazy`, the server starts with nothing loaded (~0 GB MLX RAM) and
+loads a model on the first `/v1/models/load` or chat request that names one. `--models-dir DIR`
+(repeatable) adds a directory to search for ready copies, named `<profile>` (fast) or
+`<profile>-shared`. To see what a running server holds and what its last request did, run
+`uv run solera ps`.
 
 ### Flags for `run`, `app` and `serve`
 
 | Flag | Effect |
 |---|---|
-| `<profile>:<strategy>` | Choose the strategy (see the model table) |
+| `<profile>:<strategy>` | Choose the strategy (see [Models & strategies](#models--strategies)) |
 | `--ram-gb N` | Memory tier; it must be one the model has |
 | `--cap N` | Experts per layer in the pool, overriding the tier |
-| `--context N` | Prompt plus reply limit in tokens (default from the profile: 65536) |
+| `--context N` | Prompt plus reply limit in tokens (default: 65536; KV cache grows dynamically with prompt length, so larger active contexts use more RAM) |
 | `--storage fast\|shared`, `--from`, `--store-dir`, `--side` | See [Get a model](#get-a-model) |
 
 `uv run solera --help` lists every command.
@@ -219,45 +277,35 @@ The remaining weights (attention, embeddings, norms, routers, shared experts and
 loaded from `core.safetensors` and stay in RAM: about 1.4 GB on Qwen3.6 and Gemma 4, 1.1 GB on
 GLM-4.7-Flash. Vision towers and MTP heads are skipped.
 
-**Experts on disk.** The fast copy stores each expert of each layer as one page-aligned record in
-`experts.bin`, so loading an expert is one `pread`, made with the page cache bypassed. The shared
-copy reads the same bytes from the checkpoint's stacked tensors: 9 ranges per expert, read in
-parallel, or 4 with `--side`.
+**Experts on disk (why not `mmap`, and SSD wear).** Standard `mmap` lets macOS pull the whole 20 GB
+checkpoint into page cache, starving other apps and causing swap thrashing. Instead, Solera opens
+the expert store with `F_NOCACHE` (page cache bypassed) and manages its own fixed-size pool. The
+fast copy stores each expert as one page-aligned record in `experts.bin` (one `pread` per expert);
+the shared copy reads the same bytes directly from the checkpoint's stacked tensors (9 ranges per
+expert in parallel, or 4 with `--side`). Inference only issues **reads** — zero SSD writes per
+token (SSD endurance / TBW is a write-wear limit, and `--storage shared` avoids even the one-time
+pack write).
 
-**The pool.** Each MoE layer holds at most `cap` experts in RAM, evicting the least recently
-used. The tier sets the cap: Qwen3.6 71 at 10 GB and 136 at 15 GB (of 256 experts); Gemma 4 50,
-35 and 20 at 10, 8 and 6 GB; GLM-4.7-Flash 20 at 10 GB.
-
-**Strategies.** These decide what happens, during the reply, when a router pick isn't in the pool:
-
-- `exact` reads every missing pick. The output matches stock mlx-lm.
-- `topN` (`top4`, `top6`, `top2`) reads only missing picks among the router's top N. A missing
-  pick below N is replaced by the best-scoring expert already in the pool, and the weights are
-  computed for the experts actually used. The default reads half of the router's picks (4 of 8,
-  or 2 of 4 for GLM).
-- `fill71` (Qwen only) reads picks until the pool has been claimed within a 32-token window, then
-  uses only what is resident.
-
-The prompt always runs `exact`.
+**The pool.** Each MoE layer holds at most `cap` experts in RAM, evicting the least recently used.
+The tier sets the cap: Qwen3.6 71 at 10 GB and 136 at 15 GB (of 256 experts); Gemma 4 50, 35 and 20
+at 10, 8 and 6 GB; GLM-4.7-Flash 20 at 10 GB.
 
 **Prompt processing (layer-major prefill).** The whole prompt goes through layer 0, then layer 1,
-and so on, so each expert is read about once per prompt rather than once per chunk. Within a
-layer, attention runs chunk by chunk, then the experts are read in groups of at most cap/2. A
-background thread reads the next group while the GPU computes the current one. The last groups
-read are the experts the prompt's final tokens wanted most, and they become the pool, so the reply
-starts warm.
+and so on, so each expert is read about once per prompt rather than once per chunk. Within a layer,
+attention runs chunk by chunk, then the experts are read in groups of at most cap/2. A background
+thread reads the next group while the GPU computes the current one. The last groups read are the
+experts the prompt's final tokens wanted most, and they become the pool, so the reply starts warm.
 
 **Reply tokens (decode prefetch).** While layer *l* computes, Solera runs layer *l+1*'s router on
-layer *l*'s input and reads its predicted top *k* early: k = 4 on Qwen3.6, 2 on GLM, off on
-Gemma.
+layer *l*'s input and reads its predicted top *k* early: k = 4 on Qwen3.6, 2 on GLM, off on Gemma.
 
 **Long contexts.** At head dims 256 and 512, MLX's fused attention builds the full score matrix,
 which grows with chunk × context. With `attn_budget_mb` (256 MB by default) Solera splits prefill
 attention into blocks of query rows to bound it. Each row still sees the same keys, so only
 rounding changes.
 
-**Prefix cache.** Up to 1 GB of KV snapshots (6 entries) lets a follow-up request reuse the
-prompt it shares with an earlier one.
+**Prefix cache.** Up to 1 GB of KV snapshots (6 entries) lets a follow-up request reuse the prompt
+it shares with an earlier one.
 
 Adding a model family takes a router adapter, a layer-major `Steps` class and a profile; see
 [docs/ADDING-A-MODEL.md](docs/ADDING-A-MODEL.md).
