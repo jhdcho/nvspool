@@ -29,6 +29,31 @@ default.
 Short prompts: Solera prefill 27–70 tok/s, median time to first token 2.1–3.4 s; whole model
 550–994 tok/s, 0.10–0.22 s. No reply looped in any run.
 
+## Qwen3.6-35B-A3B, context-length scaling (10 GB tier, cap 71, `top4`)
+
+Real prompts with layer-major prefill, chunk 2,048, bounded attention (`attn_budget_mb = 256`),
+deterministic sums (Solera 20k/65k/131k decode measured prior to decode prefetch `k=4`). Whole
+model is stock `mlx-lm` on the same 36 GB M4 Max (already reached 30.2 GB OS peak at 20k, so
+65k/131k resident was not run):
+
+| Prompt length | Whole model prefill | Solera prefill | Whole model decode | Solera decode | Whole model peak RAM | Solera peak RAM |
+|---|---:|---:|---:|---:|---:|---:|
+| ~3.5k tokens | 401 tok/s (8.6 s) | 438 tok/s (7.9 s) | 82.3 tok/s | 16.7 tok/s | 23.7 GB | – |
+| 20k tokens | 618 tok/s (32.4 s) | 800 tok/s (25.0 s) | 67.3 tok/s | 21.0 tok/s | 30.2 GB | 8.3 GB |
+| 65k tokens | – | 500 tok/s (131.3 s) | – | 22.4 tok/s | – | 9.8 GB |
+| 131k tokens | – | 300 tok/s (442.1 s) | – | 16.9 tok/s | – | 12.2 GB |
+
+## All three models at 20k context (10 GB tier, bounded attention vs whole model)
+
+20k-token prompt, 128 new tokens, greedy, layer-major prefill with `attn_budget_mb = 256` against
+stock `mlx_lm.stream_generate`:
+
+| Model | Whole model prefill | Solera prefill | Whole model decode | Solera decode | Whole model peak RAM | Solera peak RAM |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen3.6-35B-A3B (`top4`) | 618 tok/s (32.4 s) | 800 tok/s (25.0 s) | 67.3 tok/s | 21.0 tok/s | 30.2 GB | 8.3 GB |
+| Gemma 4 26B-A4B (`top4`) | 1,070 tok/s (19.0 s) | 717 tok/s (28.4 s) | 77.7 tok/s | 32.3 tok/s | 19.3 GB | 9.4 GB |
+| GLM-4.7-Flash (`top2`) | 457 tok/s (44.0 s) | 340 tok/s (59.2 s) | 43.0 tok/s | 15.0 tok/s | 26.0 GB | 8.9 GB |
+
 ## Qwen3.6-35B-A3B, full benchmark sets: which experts can be skipped
 
 These runs keep the whole model in RAM and simulate the expert pool (cap 71, about 7.3 GB of
