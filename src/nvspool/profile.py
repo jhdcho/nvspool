@@ -101,6 +101,22 @@ def list_names(profiles=PROFILES):
     return list(tomllib.loads(Path(profiles).read_text()))
 
 
+def format_models_help(profiles=PROFILES):
+    """Formatted summary of available profiles, RAM tiers, and strategies for CLI --help."""
+    lines = ["available models (profile[:strategy]):"]
+    for name in list_names(profiles):
+        p = resolve(name, profiles=profiles)
+        tiers = ", ".join(f"{gb} GB" for gb in sorted(p.tiers))
+        strats = ", ".join(f"{s} (default)" if s == p.strategy else s for s in p.strategies)
+        lines.append(f"  {name:14s}  tiers: {tiers:16s}  strategies: {strats}")
+    lines.append("examples:")
+    lines.append("  nvspool run qwen36-35b:top4")
+    lines.append("  nvspool app gemma4-26b --ram-gb 6")
+    lines.append("  nvspool app qwen36-35b:exact --ram-gb 15")
+    lines.append("  nvspool models                                  # list profiles and ready local copies")
+    return "\n".join(lines)
+
+
 def split_name(model):
     """'qwen36-35b:top4' -> ('qwen36-35b', 'top4'); no tag -> (name, None)."""
     name, _, tag = (model or "").partition(":")

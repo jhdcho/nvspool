@@ -216,9 +216,12 @@ def pull(
 
 
 def main(argv):
+    from nvspool.profile import format_models_help
     ap = argparse.ArgumentParser(
         prog="nvspool pull",
         description="Download (or locate) a 4-bit MLX checkpoint and prepare it for `nvspool run` / `nvspool app` / `nvspool serve`.",
+        epilog=format_models_help(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("model", nargs="?", default="qwen36-35b",
                     help="profile name (qwen36-35b, qwen4-35b, gemma4-26b, glm47-flash)")
