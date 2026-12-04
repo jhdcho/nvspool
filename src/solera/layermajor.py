@@ -84,7 +84,7 @@ class QwenSteps:
     def visits(self, tm):
         return [(i, i, lay, None) for i, lay in enumerate(tm.layers)]
 
-    def begin_macro(self, tm, n_chunks):
+    def begin_macro(self, tm, n_chunks, chunk_ids=None):
         pass
 
     def begin_visit(self, tm, meta, H):
@@ -99,6 +99,9 @@ class QwenSteps:
     def embed(self, tm, ids):
         return tm.embed_tokens(ids)
 
+    def expert_dim(self, tm, h):
+        return h.shape[-1]
+
     def attention(self, tm, li, lay, x, c, chunk_idx=0, meta=None):
         attn = lay.linear_attn if lay.is_linear else lay.self_attn
         mask = create_ssm_mask(x, c) if lay.is_linear else create_attention_mask(x, c)
@@ -111,11 +114,17 @@ class QwenSteps:
     def dense(self, lay, h):
         return h + lay.mlp(lay.post_attention_layernorm(h))
 
-    def router_input(self, lay, h):
+    def router_input(self, lay, h, chunk_idx=0):
         return lay.post_attention_layernorm(h)
+
+    def router_eval_arrays(self, chunk_idx):
+        return ()
 
     def expert_input(self, lay, h):
         return lay.post_attention_layernorm(h)
+
+    def expert_rows(self, lay, h, n, chunk_idx=0):
+        return self.expert_input(lay, h[0][n])
 
     def output(self, rt, lay, h, y, chunk_idx=0, c=None):
         """y: the weighted expert sum [..., D] in h's dtype."""
@@ -161,7 +170,7 @@ class Gemma4Steps(QwenSteps):
         out = h + lay.post_feedforward_layernorm(lay.mlp(lay.pre_feedforward_layernorm(h)))
         return out * lay.layer_scalar if lay.layer_scalar is not None else out
 
-    def router_input(self, lay, h):
+    def router_input(self, lay, h, chunk_idx=0):
         return h                                 # the router norms its own input
 
     def expert_input(self, lay, h):
@@ -218,7 +227,7 @@ class InklingSteps(QwenSteps):
             vi += 1
         return out
 
-    def begin_macro(self, tm, n_chunks):
+    def begin_macro(self, tm, n_chunks, chunk_ids=None):
         self._bs = [None] * n_chunks
         self._res = [None] * n_chunks
         self._prelude = None
@@ -296,7 +305,7 @@ class InklingSteps(QwenSteps):
             mlp_h = lay.mlp_message_gate(mlp_h, messages[..., 3, :])
         return lay.post_attention_layernorm(mlp_h).astype(dtype)
 
-    def router_input(self, lay, h):
+    def router_input(self, lay, h, chunk_idx=0):
         return h
 
     def expert_input(self, lay, h):
@@ -322,7 +331,80 @@ class InklingSteps(QwenSteps):
             snap_c[1][3] = copy.deepcopy(c[1][3])
 
 
-STEPS = {"qwen_softmax": QwenSteps, "glm_sigmoid": GlmSteps, "gemma4_router": Gemma4Steps,
+class Qwen4Steps(QwenSteps):
+    """Qwen4 MoE (qwen4_moe / qwen4_exp): 4-stream hyper-connection residual (hc * D),
+    optional per-layer embedding (PLE) before attention, GatedDeltaNet linear layers and
+    QSA full-attention layers (CacheList(KVCache, KVCache))."""
+
+    def __init__(self):
+        self._chunk_ids = []
+        self._mixed = []
+        self._inject = []
+
+    def begin_macro(self, tm, n_chunks, chunk_ids=None):
+        self._chunk_ids = list(chunk_ids) if chunk_ids is not None else [None] * n_chunks
+        self._mixed = [None] * n_chunks
+        self._inject = [None] * n_chunks
+
+    def begin_visit(self, tm, meta, H):
+        n = len(H)
+        self._mixed = [None] * n
+        self._inject = [None] * n
+
+    def end_macro(self):
+        self._chunk_ids = []
+        self._mixed = []
+        self._inject = []
+
+    def embed(self, tm, ids):
+        return mx.tile(tm.embed_tokens(ids), (1, 1, tm.hc))
+
+    def expert_dim(self, tm, h):
+        return h.shape[-1] // tm.hc
+
+    def _inject_stream(self, hyper, x, inject):
+        return hyper + (x[..., None, :] * inject[..., None]).reshape(*x.shape[:-1], -1)
+
+    def attention(self, tm, li, lay, x, c, chunk_idx=0, meta=None):
+        if lay.ple is not None:
+            conv_mask = create_ssm_mask(x, c)
+            x = x + lay.ple(x, self._chunk_ids[chunk_idx], c, mask=conv_mask)
+        mixed, inject = lay.attn_hyper_connection(x)
+        if lay.layer_type == "linear_attention":
+            conv_mask = create_ssm_mask(mixed, c)
+            out = lay.linear_attn(mixed, conv_mask, c)
+        else:
+            mask = create_attention_mask(mixed, c[0])
+            out = lay.self_attn(mixed, mask, c)
+        return self._inject_stream(x, out, inject)
+
+    def dense(self, lay, h):
+        mixed, inject = lay.mlp_hyper_connection(h)
+        return self._inject_stream(h, lay.mlp(mixed), inject)
+
+    def router_input(self, lay, h, chunk_idx=0):
+        mixed, inject = lay.mlp_hyper_connection(h)
+        self._mixed[chunk_idx] = mixed
+        self._inject[chunk_idx] = inject
+        return mixed
+
+    def router_eval_arrays(self, chunk_idx):
+        return [a for a in (self._mixed[chunk_idx], self._inject[chunk_idx]) if a is not None]
+
+    def expert_rows(self, lay, h, n, chunk_idx=0):
+        return self._mixed[chunk_idx][0][n]
+
+    def output(self, rt, lay, h, y, chunk_idx=0, c=None):
+        mixed = self._mixed[chunk_idx]
+        inject = self._inject[chunk_idx]
+        self._mixed[chunk_idx] = None
+        self._inject[chunk_idx] = None
+        shared = mx.sigmoid(lay.mlp.shared_expert_gate(mixed)) * lay.mlp.shared_expert(mixed)
+        return self._inject_stream(h, y + shared, inject)
+
+
+STEPS = {"qwen_softmax": QwenSteps, "qwen4_softmax": Qwen4Steps,
+         "glm_sigmoid": GlmSteps, "gemma4_router": Gemma4Steps,
          "inkling2_sigmoid": InklingSteps}
 
 
@@ -547,11 +629,14 @@ def prefill(rt, model, cache, ids, chunk, pos0=0, snap=None, overlap=True, prefe
                           | ({snap} if snap and ma < snap < mb else set()))
             bounds = list(zip(cuts[:-1], cuts[1:]))
             H = []
+            chunk_ids = []
             for a, b in bounds:
-                h = fam.embed(tm, mx.array([ids[a:b]]))
+                cid = mx.array([ids[a:b]])
+                h = fam.embed(tm, cid)
                 mx.eval(h)
                 H.append(h)
-            fam.begin_macro(tm, len(bounds))
+                chunk_ids.append(cid)
+            fam.begin_macro(tm, len(bounds), chunk_ids=chunk_ids)
 
             def prefetch_first(start_pos, cur_layer=None):
                 """Blind read of the first group of the next pooled visit at or after start_pos."""
@@ -596,11 +681,11 @@ def prefill(rt, model, cache, ids, chunk, pos0=0, snap=None, overlap=True, prefe
                 # B. router
                 t0 = time.perf_counter()
                 W, WT = [], []
-                for h in H:
-                    _, gates = rt.adapter.scores(block, fam.router_input(lay, h))
+                for i, h in enumerate(H):
+                    _, gates = rt.adapter.scores(block, fam.router_input(lay, h, chunk_idx=i))
                     wanted = rt.adapter.wanted(block, gates)
                     wts = rt.adapter.weights(block, gates, wanted).reshape(-1, k).astype(mx.float32)
-                    mx.eval(wanted, wts)
+                    mx.eval(wanted, wts, *fam.router_eval_arrays(i))
                     W.append(np.asarray(wanted).reshape(-1, k).astype(np.int64))
                     WT.append(wts)
                 allw = np.concatenate(W)
@@ -627,7 +712,8 @@ def prefill(rt, model, cache, ids, chunk, pos0=0, snap=None, overlap=True, prefe
                     flat = w.reshape(-1)
                     srt = np.argsort(flat, kind="stable")
                     orders.append((flat, srt))
-                acc = [mx.zeros((b - a, H[0].shape[-1]), dtype=mx.float32) for a, b in bounds]
+                edim = fam.expert_dim(tm, H[0])
+                acc = [mx.zeros((b - a, edim), dtype=mx.float32) for a, b in bounds]
                 mx.eval(acc)
                 warm_set = set(warm)
                 n_warm = sum(1 for g in groups[-2:] if set(g) <= warm_set) if keep_warm else 0
@@ -668,7 +754,7 @@ def prefill(rt, model, cache, ids, chunk, pos0=0, snap=None, overlap=True, prefe
                             raise RuntimeError(f"layer {layer}: a non-resident expert reached the matmul")
                         n = mx.array((sel // k).astype(np.uint32))
                         j = mx.array((sel % k).astype(np.uint32))
-                        xs = fam.expert_input(lay, H[i][0][n])[:, None, :]   # rows of a row-wise norm
+                        xs = fam.expert_rows(lay, H[i], n, chunk_idx=i)[:, None, :]   # rows of a row-wise norm
                         idx = mx.array(loc.astype(np.uint32))
 
                         def proj(v, name):
@@ -711,7 +797,7 @@ def prefill(rt, model, cache, ids, chunk, pos0=0, snap=None, overlap=True, prefe
                 # D. block output, then the pool
                 for i, (a, b) in enumerate(bounds):
                     h = H[i]
-                    H[i] = fam.output(rt, lay, h, acc[i].astype(h.dtype).reshape(h.shape), chunk_idx=i, c=c)
+                    H[i] = fam.output(rt, lay, h, acc[i].astype(h.dtype).reshape(*h.shape[:-1], edim), chunk_idx=i, c=c)
                     mx.eval(H[i], *fam.output_eval_arrays(c))
                     if snaps is not None and b == snap:
                         fam.patch_snap(snaps[vi], c)

@@ -279,7 +279,7 @@ class Engine:
     def _resolve_thinking(self, thinking=None, reasoning_effort=None):
         eff = reasoning_effort.strip().lower() if isinstance(reasoning_effort, str) and reasoning_effort.strip() else None
         if thinking is None:
-            think = (eff != "none") if eff is not None else bool(self.p.thinking)
+            think = (eff not in ("none", "off")) if eff is not None else bool(self.p.thinking)
         else:
             think = bool(thinking)
         return think, eff
@@ -307,12 +307,16 @@ class Engine:
         kw = {"tools": tools} if tools else {}
         tmpl = getattr(self.tok, "chat_template", "") or ""
         if "reasoning_effort" in tmpl:
+            qwen4_efforts = "'off'" in tmpl or '"off"' in tmpl
             if not think:
-                kw["reasoning_effort"] = "none"
+                kw["reasoning_effort"] = "off" if qwen4_efforts else "none"
             elif eff is not None:
-                kw["reasoning_effort"] = eff
+                if qwen4_efforts:
+                    kw["reasoning_effort"] = {"none": "off", "medium": "high"}.get(eff, eff)
+                else:
+                    kw["reasoning_effort"] = {"off": "none", "xhigh": "high"}.get(eff, eff)
             else:
-                kw["reasoning_effort"] = "medium"
+                kw["reasoning_effort"] = "high" if qwen4_efforts else "medium"
         full = list(self.tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True,
                                                  enable_thinking=think, **kw))
         try:
@@ -437,6 +441,10 @@ class Engine:
             for p in getattr(rt, "pooled", {}).values():
                 if hasattr(p, "release"):
                     p.release()
+            ple_store = getattr(rt, "ple_store", None)
+            if ple_store is not None and hasattr(ple_store, "close"):
+                ple_store.close()
+                rt.ple_store = None
             store = getattr(rt, "store", None)
             if store is not None and hasattr(store, "close"):
                 store.close()
