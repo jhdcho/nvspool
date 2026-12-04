@@ -4,12 +4,14 @@
 
 [project]
 name = "nvspool"
-version = "0.1.0.dev0"
-description = "Run mixture-of-experts models on a Mac in a third of the RAM, by streaming experts from the SSD. No retraining."
+version = "0.1.0"
+description = "NVMe-spooled MoE inference for Apple Silicon — run 26B–56B language models in 6–10 GB RAM."
 readme = "README.md"
+authors = [{ name = "Jason Cho" }]
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.12,<3.15"   # mlx 0.32.2 has wheels for 3.12-3.14 only
+keywords = ["mlx", "moe", "apple-silicon", "nvme", "inference"]
 classifiers = [
     "Operating System :: MacOS",
     "Programming Language :: Python :: 3",
@@ -31,7 +33,9 @@ serve = [                              # nvspool serve
 nvspool = "nvspool.__main__:cli"
 
 [project.urls]
+Homepage = "https://github.com/jhdcho/nvspool"
 Repository = "https://github.com/jhdcho/nvspool"
+Issues = "https://github.com/jhdcho/nvspool/issues"
 
 [build-system]
 requires = ["hatchling"]

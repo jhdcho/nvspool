@@ -96,7 +96,7 @@ On short prompts, **Gemma 4 26B-A4B (`top4`)** also offers smaller tiers: 36–3
 23–26 tok/s at 8 GB, and 17 tok/s at the **6 GB tier** (useful on 16 GB Macs). **GLM-4.7-Flash**
 decodes at 14–20 tok/s (`top2`) or 9–13 tok/s (`exact`, identical output to the whole model).
 
-Full tables (including fast-vs-shared storage speedups) are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Full tables (including fast-vs-shared storage speedups) are in [docs/BENCHMARKS.md](https://github.com/jhdcho/nvspool/blob/main/docs/BENCHMARKS.md).
 
 If you're dedicating the whole machine to inference and the model fits in RAM with room to spare,
 plain mlx-lm is about 4× faster. NVSpool is for when it doesn't fit — or when you need RAM left over
@@ -120,7 +120,7 @@ commands.
 
 The default tier is 10 GB and the default context limit is 65,536 (64K). All profiles are
 **text-only** (vision towers are skipped; image inputs return HTTP 400). Profiles live in
-[src/nvspool/profiles.toml](src/nvspool/profiles.toml). Each model keeps its own licence (Qwen3.6 /
+[src/nvspool/profiles.toml](https://github.com/jhdcho/nvspool/blob/main/src/nvspool/profiles.toml). Each model keeps its own licence (Qwen3.6 /
 Qwen4: Apache-2.0; GLM-4.7-Flash: MIT; Gemma 4: see its model card).
 
 ### What the strategies (`top4`, `top2`, `top6`, `exact`, `fill71`) mean
@@ -259,7 +259,7 @@ one.
 
 `--side` (shared only) also copies the scales and biases, about 6% of the expert bytes, so each
 expert takes 4 reads instead of 9. `--store-dir` picks where the copy goes. NVSpool never
-overwrites a directory that holds something else. [docs/STORAGE.md](docs/STORAGE.md) covers the
+overwrites a directory that holds something else. [docs/STORAGE.md](https://github.com/jhdcho/nvspool/blob/main/docs/STORAGE.md) covers the
 lower-level `pack`, `index`, `verify` and `inspect` commands. `nvspool inspect <checkpoint>` reads
 only the headers and reports whether a model suits this approach.
 
@@ -388,8 +388,8 @@ rounding changes.
 it shares with an earlier one.
 
 Adding a model family takes a router adapter, a layer-major `Steps` class and a profile; see
-[docs/ADDING-A-MODEL.md](docs/ADDING-A-MODEL.md).
+[docs/ADDING-A-MODEL.md](https://github.com/jhdcho/nvspool/blob/main/docs/ADDING-A-MODEL.md).
 
 ## Licence
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0. See [LICENSE](https://github.com/jhdcho/nvspool/blob/main/LICENSE) and [NOTICE](https://github.com/jhdcho/nvspool/blob/main/NOTICE).
