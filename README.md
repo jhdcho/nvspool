@@ -194,45 +194,55 @@ uv pip install --python ~/.nvspool-qwen4/bin/python --no-deps nvspool
 
 ## Get a model
 
-### Download
+### Quick setup guide — pick your path
 
-```bash
-nvspool pull qwen36-35b
-```
+Paths 1 and 2 are recommended for most users:
 
-`pull` first looks for a copy you already have, in LM Studio's model folders or the Hugging Face
-cache. To be reused, that copy must have the same model type and checkpoint name as the profile,
-4-bit quantization, and every shard present. Otherwise `pull` downloads from Hugging Face; it checks
-free disk space first, and an interrupted download resumes. It then builds the fast copy under
-`~/.nvspool/models/` (set `NVSPOOL_HOME` to move it), checks 40 random expert records against the
-source, and deletes the download.
+- **Path 1 *(Recommended — you already downloaded an MLX model, e.g. in LM Studio or Hugging Face)* → Shared copy**
+  - **What "shared copy" means:** NVSpool shares your existing MLX folder with LM Studio / `mlx-lm` instead of duplicating the 20–30 GB model. It only writes a small **~1.3–1.5 GB** core + index (~1 s setup) and streams the rest straight from your existing files.
+  - **Tradeoff:** Identical output and tiny extra disk space, at ~10–15% slower decode on Qwen3.6 / novel Qwen4 tokens (about the same on Gemma 4). Keep your original folder in place.
+  ```bash
+  nvspool app qwen36-35b --storage shared --from ~/path/to/Qwen3.6-35B-A3B-4bit
+  ```
+
+- **Path 2 *(Recommended — you haven't downloaded the model yet)* → Download & pack fast copy**
+  - **What it does:** Downloads the 4-bit MLX checkpoint, repacks it into NVSpool's own single-read format (`experts.bin`, plus `ple.bin` on Qwen4), verifies 40 random records, and deletes the original download.
+  - **Tradeoffs:** **Full speed** and ~1× final disk size (~15–31 GB). **Caveats:** requires **~2× the model's size in peak free SSD space during setup** (while both the download and packed copy exist), and **other MLX apps (LM Studio, plain `mlx-lm`) cannot open NVSpool's packed format** (add `--keep-download` or `--storage shared` if you want to share with other apps).
+  ```bash
+  nvspool pull qwen36-35b
+  nvspool app qwen36-35b
+  ```
+
+- **Path 3 *(You already downloaded an MLX model and want maximum speed)* → Pack your own fast copy**
+  - **What it does:** Converts your existing MLX folder into NVSpool's fast format (~30 s).
+  - **Tradeoffs:** Uses ~1× extra SSD space (~18–31 GB) while both copies exist; once verified, you can delete the original download if you don't need it for other apps (or pass `--store-dir <dir>` to place the fast copy on another drive).
+  ```bash
+  nvspool app qwen36-35b --from ~/path/to/Qwen3.6-35B-A3B-4bit
+  ```
+
+After the first run on any path, later runs don't need `--from` (`nvspool app qwen36-35b`, or add `--storage shared` for Path 1).
+
+### `nvspool pull` details & flags
+
+`nvspool pull <model>` first looks for a matching 4-bit copy you already have in LM Studio's model
+folders or the Hugging Face cache; otherwise it downloads from Hugging Face with resume and free-space
+checks, writes into `~/.nvspool/models/` (set `NVSPOOL_HOME` to move it), verifies, and cleans up the
+download.
 
 | Flag | Effect |
 |---|---|
-| `--storage shared` | Keep the checkpoint and set up a shared copy (about 1.3 GB) instead of a fast copy |
+| `--storage shared` | Keep the standard MLX checkpoint and set up a ~1.3–1.5 GB shared copy instead of packing |
 | `--keep-download` | With the fast copy, keep the downloaded checkpoint |
 | `--download-only` | Download only; set up no copy |
 | `--force-download` | Ignore local copies |
 | `--find` | List the local copies it would reuse, then exit |
 | `--repo`, `--revision`, `--download-dir`, `--store-dir` | Override where it downloads from or writes to |
 
-### Use a checkpoint you already have
+### Supported local checkpoint formats (`--from`)
 
-Download any `mlx-lm`-formatted checkpoint (from `mlx-community`, `unsloth`, LM Studio's MLX
-downloads, or your own `mlx_lm.convert` run) and pass `--from <dir>` once to `run`, `app` or
-`serve`. NVSpool packs or indexes it automatically and verifies the copy; later runs find it without
-`--from`.
-
-```bash
-# Fast copy (packs experts.bin — plus ple.bin on Qwen4 — then you can delete the original download)
-nvspool app qwen36-35b --from ~/path/to/Qwen3.6-35B-A3B-4bit
-
-# Shared copy (~1.3–1.5 GB extra disk; streams experts and Qwen4 PLE straight from your download)
-nvspool app qwen36-35b --storage shared --from ~/path/to/Qwen3.6-35B-A3B-4bit
-```
-
-Any `run`, `app` or `serve` command accepts `--from` (plus `--store-dir <dir>` to place the NVSpool
-copy on another drive). The checkpoint must be in `mlx-lm` format (`mlx_lm.convert` layout):
+Any `run`, `app` or `serve` command accepts `--from <dir>` (from `mlx-community`, `unsloth`, LM
+Studio's MLX downloads, or your own `mlx_lm.convert` run) plus `--store-dir <dir>`. The checkpoint
+must be in `mlx-lm` format:
 
 - `config.json` plus sharded `*.safetensors` with `model.safetensors.index.json`.
 - Routed experts stacked into one `[experts, …]` tensor per projection (`switch_mlp` layout). For
@@ -252,10 +262,10 @@ one.
 
 | | Fast copy (default) | Shared copy (`--storage shared`) |
 |---|---|---|
-| What it writes | `experts.bin` (one page-aligned record per expert; plus `ple.bin` on Qwen4) and `core.safetensors` | Only `core.safetensors` and an index; experts (and Qwen4 PLE) stream from your checkpoint |
-| Extra disk | About the model's text size (~18–31 GB) | ~1.3–1.5 GB |
-| Speed | Full (Qwen4 cold PLE ~2.8 ms/tok) | Gemma 4 about the same; Qwen3.6 0.85× short / 0.92× at 20k; Qwen4 cold PLE ~8–11 ms/tok, ~0.1 ms/tok warm |
-| Your checkpoint | Can be deleted afterwards | Must stay where it is, unchanged (checked on each open) |
+| What it writes | `experts.bin` (one page-aligned record per expert; plus `ple.bin` on Qwen4) and `core.safetensors` | Only `core.safetensors` and an index; streams weights straight from your MLX folder |
+| Extra disk | ~1× model size (~18–31 GB); ~2× peak during `pull` | ~1.3–1.5 GB (no duplicate weights) |
+| Speed | Full speed | Gemma 4 about the same; Qwen3.6 ~15% slower short / ~8% at 20k; Qwen4 ~10–15% slower on first-seen tokens, nearly identical once warmed up |
+| Other MLX apps (LM Studio, …) | Cannot open NVSpool's packed format (original download can be deleted) | Unchanged; both share the same checkpoint files (must stay in place) |
 
 `--side` (shared only) also copies the scales and biases, about 6% of the expert bytes, so each
 expert takes 4 reads instead of 9. `--store-dir` picks where the copy goes. NVSpool never
