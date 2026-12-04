@@ -10,9 +10,17 @@ You can use it three ways: as an OpenAI-compatible server on `127.0.0.1:11500` (
 Continue, Open WebUI or any OpenAI SDK), as an offline browser chat app served from the same port,
 or as a terminal chat.
 
-Status: 0.1, in development. Apple silicon only. Built on MLX 0.32.2 and mlx-lm 0.31.3 (pinned to
-match the benchmark runs). Tested on an M4 Max with 36 GB; 16 GB is the intended minimum and hasn't
-been tested yet.
+[Benchmarks](#benchmarks) · [Models & strategies](#models--strategies) · [Install](#install--quick-start) · [Get a model](#get-a-model) · [Qwen4 preview](#try-qwen4-35b-a3b-preview) · [Run & API](#run) · [How it works](#how-it-works)
+
+**Built on Apple MLX:** NVSpool runs directly on Apple's [MLX](https://github.com/ml-explore/mlx)
+and [mlx-lm](https://github.com/ml-explore/mlx-lm) (not llama.cpp/GGUF) to take advantage of Apple
+Silicon's unified memory and Metal kernels, using 4-bit MLX checkpoints from
+[mlx-community](https://huggingface.co/mlx-community), Unsloth, or LM Studio. Model architecture
+support tracks `mlx-lm` (currently pinned at MLX `0.32.2` / `mlx-lm 0.31.3` to match the benchmarks
+below; Qwen4 uses the preview `mlx-lm` workaround until `mlx-lm 0.33` ships on PyPI).
+
+Status: 0.1, in development. Apple silicon only. Tested on an M4 Max with 36 GB; 16 GB is the
+intended minimum and hasn't been tested yet.
 
 ## Background
 
@@ -391,8 +399,8 @@ token (SSD endurance / TBW is a write-wear limit, and `--storage shared` avoids 
 pack write).
 
 **The pool.** Each MoE layer holds at most `cap` experts in RAM, evicting the least recently used.
-The tier sets the cap: Qwen3.6 71 at 10 GB and 136 at 15 GB (of 256 experts); Gemma 4 50, 35 and 20
-at 10, 8 and 6 GB; GLM-4.7-Flash 20 at 10 GB.
+The tier sets the cap: Qwen3.6 and Qwen4 71 at 10 GB and 136 at 15 GB (of 256 experts); Gemma 4 50,
+35 and 20 at 10, 8 and 6 GB; GLM-4.7-Flash 20 at 10 GB.
 
 **Prompt processing (layer-major prefill).** The whole prompt goes through layer 0, then layer 1,
 and so on, so each expert is read about once per prompt rather than once per chunk. Within a layer,
@@ -401,7 +409,8 @@ thread reads the next group while the GPU computes the current one. The last gro
 experts the prompt's final tokens wanted most, and they become the pool, so the reply starts warm.
 
 **Reply tokens (decode prefetch).** While layer *l* computes, NVSpool runs layer *l+1*'s router on
-layer *l*'s input and reads its predicted top *k* early: k = 4 on Qwen3.6, 2 on GLM, off on Gemma.
+layer *l*'s input and reads its predicted top *k* early: k = 4 on Qwen3.6 and Qwen4, 2 on GLM, off
+on Gemma.
 
 **Long contexts.** At head dims 256 and 512, MLX's fused attention builds the full score matrix,
 which grows with chunk × context. With `attn_budget_mb` (256 MB by default) NVSpool splits prefill
