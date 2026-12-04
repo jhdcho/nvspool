@@ -156,42 +156,6 @@ nvspool app qwen36-35b
 *(Developing from source: `git clone https://github.com/jhdcho/nvspool && cd nvspool && uv sync --extra serve`,
 then prefix commands with `uv run`.)*
 
-### Try Qwen4-35B-A3B (preview)
-
-Qwen4-35B-A3B needs a newer `mlx-lm` build than the pinned PyPI release (`ml-explore/mlx-lm#2140` /
-`mlx-lm >= 0.33`). Until `mlx-lm` ships on PyPI, install `nvspool` into a small isolated venv with
-the Qwen4 `mlx-lm` build (no `git clone` needed; requires [uv](https://docs.astral.sh/uv/)):
-
-```bash
-# 1. Isolated venv with Qwen4-capable mlx-lm + nvspool from PyPI
-uv venv ~/.nvspool-qwen4 --python 3.13
-uv pip install --python ~/.nvspool-qwen4/bin/python \
-  "mlx>=0.32.4" \
-  "git+https://github.com/jundot/mlx-lm.git@7b35ab57159442082a64f0a8282ea61b4940cd17" \
-  fastapi uvicorn
-uv pip install --python ~/.nvspool-qwen4/bin/python --no-deps nvspool
-
-# 2. Download a compatible 4-bit MLX checkpoint (~31.3 GB; skip if you already have one)
-#    Also works with mlx-community/Qwen4-35B-A3B-4bit or unsloth/Qwen4-35B-A3B-MLX-4bit.
-#    (GGUF and mlx-vlm oQ4e-mtp shard builds are not supported.)
-~/.nvspool-qwen4/bin/hf download mlx-community/Qwen4-35B-A3B-4bit-text \
-  --local-dir ~/models/Qwen4-35B-A3B-4bit
-
-# 3. Run in terminal (`run`) or browser UI (`app`) — pick ONE storage mode:
-# Option A: Shared copy (recommended first try — ~1.5 GB extra disk, 1 s setup, keeps your folder)
-~/.nvspool-qwen4/bin/nvspool run qwen4-35b --storage shared --from ~/models/Qwen4-35B-A3B-4bit
-
-# Option B: Fast copy (needs ~31 GB extra disk during setup, ~30 s; delete original folder after)
-~/.nvspool-qwen4/bin/nvspool run qwen4-35b --from ~/models/Qwen4-35B-A3B-4bit
-```
-
-- Swap `run` for `app` to open the browser UI at `http://127.0.0.1:11500/`, or `serve` for
-  OpenCode / OpenAI clients.
-- To store NVSpool's copy on an external SSD, add `--store-dir /Volumes/YourSSD/nvspool-models/qwen4-35b`
-  (or set `NVSPOOL_HOME=/Volumes/YourSSD/nvspool`).
-- After the first setup, later runs don't need `--from`:
-  `~/.nvspool-qwen4/bin/nvspool run qwen4-35b --storage shared` (or omit `--storage shared` for fast).
-
 ## Get a model
 
 ### Quick setup guide — pick your path
@@ -272,6 +236,42 @@ expert takes 4 reads instead of 9. `--store-dir` picks where the copy goes. NVSp
 overwrites a directory that holds something else. [docs/STORAGE.md](https://github.com/jhdcho/nvspool/blob/main/docs/STORAGE.md) covers the
 lower-level `pack`, `index`, `verify` and `inspect` commands. `nvspool inspect <checkpoint>` reads
 only the headers and reports whether a model suits this approach.
+
+## Try Qwen4-35B-A3B (preview)
+
+Qwen4-35B-A3B needs a newer `mlx-lm` build than the pinned PyPI release (`ml-explore/mlx-lm#2140` /
+`mlx-lm >= 0.33`). Until `mlx-lm` ships on PyPI, install `nvspool` into a small isolated venv with
+the Qwen4 `mlx-lm` build (no `git clone` needed; requires [uv](https://docs.astral.sh/uv/)):
+
+```bash
+# 1. Isolated venv with Qwen4-capable mlx-lm + nvspool from PyPI
+uv venv ~/.nvspool-qwen4 --python 3.13
+uv pip install --python ~/.nvspool-qwen4/bin/python \
+  "mlx>=0.32.4" \
+  "git+https://github.com/jundot/mlx-lm.git@7b35ab57159442082a64f0a8282ea61b4940cd17" \
+  fastapi uvicorn
+uv pip install --python ~/.nvspool-qwen4/bin/python --no-deps nvspool
+
+# 2. Download a compatible 4-bit MLX checkpoint (~31.3 GB; skip if you already have one)
+#    Also works with mlx-community/Qwen4-35B-A3B-4bit or unsloth/Qwen4-35B-A3B-MLX-4bit.
+#    (GGUF and mlx-vlm oQ4e-mtp shard builds are not supported.)
+~/.nvspool-qwen4/bin/hf download mlx-community/Qwen4-35B-A3B-4bit-text \
+  --local-dir ~/models/Qwen4-35B-A3B-4bit
+
+# 3. Run in terminal (`run`) or browser UI (`app`) — pick ONE storage mode:
+# Option A: Shared copy (recommended first try — ~1.5 GB extra disk, 1 s setup, keeps your folder)
+~/.nvspool-qwen4/bin/nvspool run qwen4-35b --storage shared --from ~/models/Qwen4-35B-A3B-4bit
+
+# Option B: Fast copy (needs ~31 GB extra disk during setup, ~30 s; delete original folder after)
+~/.nvspool-qwen4/bin/nvspool run qwen4-35b --from ~/models/Qwen4-35B-A3B-4bit
+```
+
+- Swap `run` for `app` to open the browser UI at `http://127.0.0.1:11500/`, or `serve` for
+  OpenCode / OpenAI clients.
+- To store NVSpool's copy on an external SSD, add `--store-dir /Volumes/YourSSD/nvspool-models/qwen4-35b`
+  (or set `NVSPOOL_HOME=/Volumes/YourSSD/nvspool`).
+- After the first setup, later runs don't need `--from`:
+  `~/.nvspool-qwen4/bin/nvspool run qwen4-35b --storage shared` (or omit `--storage shared` for fast).
 
 ## Run
 
