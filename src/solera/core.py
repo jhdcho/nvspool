@@ -77,6 +77,7 @@ class Runtime:
     _caps = None
     _visit_order = None
     _visit_idx = 0
+    ple_store = None
 
     def cap_for(self, layer):
         if isinstance(self._caps, dict):
@@ -102,6 +103,8 @@ class Runtime:
         self.adapter = adapters.get(self.man["adapter"]) if level == 2 else None
         self.policy = Policy(strategy, self._caps, self.man["picks"], self.man["experts"], width)
         self.store = ExpertStore(self.root, threads=threads)
+        self._threads = threads
+        self.ple_store = None
         self.request = 0
         self.pos = 0
         self.prompt_len = 0
@@ -133,11 +136,29 @@ class Runtime:
         config = json.loads((self.root / "config.json").read_text())
         if config.get("model_type") in ("inkling2", "inkling2_loop") and self.man.get("skipped_bytes", {}).get("vision_tower"):
             config = dict(config, vision_config=None)
-        model_class, args_class = _get_classes(config=config)
+        try:
+            model_class, args_class = _get_classes(config=config)
+        except ValueError as exc:
+            mt = config.get("model_type")
+            if mt in ("qwen4_moe", "qwen4_exp"):
+                raise RuntimeError(
+                    f"model_type {mt!r} requires a newer mlx-lm with Qwen4 MoE support "
+                    "(ml-explore/mlx-lm PR #2140 or mlx-lm >= 0.33). "
+                    "Upgrade mlx-lm before loading this model."
+                ) from exc
+            raise
         model = model_class(args_class.from_dict(config))
         self.pooled = {}
         self.blocks = {}
         self._split = {}
+        if self.man.get("ple_layers"):
+            from solera.ple import DiskNGramEmbedding, PleStore
+            self.ple_store = PleStore(self.root, self.man, threads=getattr(self, "_threads", 8))
+            for pmeta in self.man["ple_layers"]:
+                parent_path, attr = pmeta["prefix"].rsplit(".", 1)
+                parent, _ = _resolve_compat(model, parent_path)
+                stock_emb = getattr(parent, attr)
+                setattr(parent, attr, DiskNGramEmbedding(stock_emb, self.ple_store, pmeta["layer"]))
         for meta in self.man["moe_layers"]:
             block, prefix = _resolve_compat(model, meta["prefix"])
             stock = getattr(block, meta["attr"])
@@ -265,6 +286,8 @@ class Runtime:
         self.policy.begin_request()
         self.missing, self.waiting_layers = [], []
         self.sweep_stats = {"chunks": 0, "groups": 0, "experts_read": 0, "union": 0}
+        if getattr(self, "ple_store", None) is not None:
+            self.ple_store.reset_stats()
 
     def begin_chunk(self, pos, n):
         """A prompt chunk of n tokens starting at position pos (milestone 3). Prompt positions
@@ -490,6 +513,13 @@ class Runtime:
             d = self.policy.route(layer, scores, row)
             self._apply(layer, d)
 
+    def close(self):
+        if getattr(self, "ple_store", None) is not None:
+            self.ple_store.close()
+            self.ple_store = None
+        if getattr(self, "store", None) is not None and hasattr(self.store, "close"):
+            self.store.close()
+
     # ----- reporting ------------------------------------------------------------
     def request_stats(self):
         led = [r for r in self.store.ledger if r[0] == self.request]
@@ -499,7 +529,7 @@ class Runtime:
         n = max(len(self.missing), 1)
         visits = len(self._visit_order) if self._visit_order else len(self.man["moe_layers"])
         k = self.man["picks"] * visits
-        return {
+        out = {
             "reply_tokens": len(self.missing),
             "bytes_reply": sum(r[5] for r in reply),
             "bytes_prompt": sum(r[5] for r in prompt),
@@ -517,3 +547,6 @@ class Runtime:
             "mb_total_per_reply_token": (sum(r[5] for r in reply) + sum(r[5] for r in pre)) / n / 1e6,
             "prefetch": dict(self.prefetch_stats, wait_ms_per_token=1e3 * self.prefetch_wait / n),
         }
+        if getattr(self, "ple_store", None) is not None:
+            out["ple"] = dict(self.ple_store.stats)
+        return out

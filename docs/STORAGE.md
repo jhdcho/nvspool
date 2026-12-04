@@ -6,16 +6,18 @@ and space.
 
 | | Fast copy (default) | Shared copy |
 |---|---|---|
-| What it is | Solera's own format: the experts rewritten into one page-aligned `experts.bin`, one read per expert | Reads the experts straight from the checkpoint you already have; Solera keeps only a small core copy |
-| Extra space | About the model's size (Qwen3.6 about 18 GB, Gemma 4 about 13 GB) | About 1.3 GB (3.2 GB for Qwen3.6 with `--side`) |
-| Speed | Full speed | Gemma 4 about the same; Qwen3.6 about 15% slower decode on short prompts, 8% at 20k |
+| What it is | Solera's own format: experts in one page-aligned `experts.bin` (one read per expert), plus `ple.bin` (one read per n-gram row) on Qwen4 | Reads experts (and Qwen4 PLE tables) straight from the checkpoint you already have; Solera keeps only a small core copy |
+| Extra space | About the model's text size (Qwen3.6 ~18 GB, Qwen4 ~31 GB, Gemma 4 ~13 GB) | ~1.3–1.5 GB (3.2 GB for Qwen3.6 with `--side`) |
+| Speed | Full speed (Qwen4 cold PLE ~2.8 ms/tok) | Gemma 4 about the same; Qwen3.6 ~15% slower decode short / 8% at 20k; Qwen4 cold PLE ~8–11 ms/tok (~0.1 ms/tok warm) |
 | Other apps (LM Studio, …) | Can't open it; they keep their own copy | Unchanged; both use the same files |
 
 Speeds are from the cold-cache comparison in [BENCHMARKS.md](BENCHMARKS.md#storage-fast-copy-against-shared-copy).
 
 ```bash
 solera run qwen36-35b --from <checkpoint>                     # makes the fast copy the first time, then reuses it
-solera run qwen36-35b --storage shared --from <checkpoint>    # makes <model dir>-shared (about 1.3 GB) once
+solera run qwen36-35b --storage shared --from <checkpoint>    # makes <model dir>-shared (~1.3 GB) once
+solera run qwen4-35b  --from <checkpoint>                     # fast copy (experts.bin + ple.bin)
+solera run qwen4-35b  --storage shared --from <checkpoint>    # shared copy (~1.5 GB, streams experts + PLE in place)
 solera run qwen36-35b --storage shared                        # later runs: no --from needed
 ```
 

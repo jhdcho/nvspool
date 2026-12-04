@@ -28,7 +28,12 @@ def kind(d):
     man = json.loads(m.read_text())
     if man.get("layout", "packed") == "source":
         return "shared"
-    return "fast" if (d / "experts.bin").is_file() else None
+    if not (d / "experts.bin").is_file():
+        return None
+    ple = man.get("ple_file") or {}
+    if ple.get("file") and not (d / ple["file"]).is_file():
+        return None
+    return "fast"
 
 
 def _same_source(d, src):

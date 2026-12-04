@@ -199,7 +199,35 @@ class Inkling2Sigmoid:
         return mx.sigmoid(x.astype(mx.float32) @ g.weight.T) + g.e_score_correction_bias
 
 
-ADAPTERS = {"qwen_softmax": QwenSoftmax, "glm_sigmoid": GlmSigmoid, "gemma4_router": Gemma4Router,
+class Qwen4TopKSoftmax:
+    """Top-k on raw float32 gate logits, softmax over the chosen logits, float32-accumulated
+    weighted sum cast back to input dtype, plus one sigmoid-gated shared expert.
+    Matches mlx_lm.models.qwen4_exp.layers.SparseMoeBlock (used by qwen4_moe)."""
+
+    name = "qwen4_softmax"
+    split = False
+
+    def scores(self, block, x):
+        logits = block.gate(x.astype(mx.float32))
+        return logits, logits
+
+    def wanted(self, block, gates):
+        k = block.top_k
+        return mx.argpartition(-gates, k - 1, axis=-1)[..., :k]
+
+    def weights(self, block, gates, used):
+        return mx.softmax(mx.take_along_axis(gates, used, axis=-1), axis=-1)
+
+    def combine(self, block, x, y, w):
+        out = (y * w[..., None]).sum(axis=-2).astype(x.dtype)
+        return out + mx.sigmoid(block.shared_expert_gate(x)) * block.shared_expert(x)
+
+    def predict(self, block, x):
+        return block.gate(x.astype(mx.float32))
+
+
+ADAPTERS = {"qwen_softmax": QwenSoftmax, "qwen4_softmax": Qwen4TopKSoftmax,
+            "glm_sigmoid": GlmSigmoid, "gemma4_router": Gemma4Router,
             "inkling2_sigmoid": Inkling2Sigmoid}
 
 

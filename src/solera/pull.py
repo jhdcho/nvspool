@@ -220,7 +220,8 @@ def main(argv):
         prog="solera pull",
         description="Download (or locate) a 4-bit MLX checkpoint and prepare it for `solera run` / `solera app` / `solera serve`.",
     )
-    ap.add_argument("model", nargs="?", default="qwen36-35b", help="profile name (qwen36-35b, gemma4-26b, glm47-flash)")
+    ap.add_argument("model", nargs="?", default="qwen36-35b",
+                    help="profile name (qwen36-35b, qwen4-35b, gemma4-26b, glm47-flash)")
     ap.add_argument("--repo", help="override Hugging Face repository id")
     ap.add_argument("--revision", help="pin a specific Hugging Face commit or tag")
     ap.add_argument("--storage", choices=storage.STORAGES, default="fast",

@@ -550,7 +550,7 @@ def create_app(worker):
             return _error(400, "thinking must be a boolean")
         reasoning_effort = body.get("reasoning_effort")
         if reasoning_effort is not None:
-            valid_efforts = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+            valid_efforts = ("off", "none", "minimal", "low", "medium", "high", "xhigh", "max")
             if not isinstance(reasoning_effort, str) or reasoning_effort.strip().lower() not in valid_efforts:
                 return _error(400, f"reasoning_effort must be one of {', '.join(valid_efforts)}")
             reasoning_effort = reasoning_effort.strip().lower()

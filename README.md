@@ -86,13 +86,21 @@ for containers, IDEs and the rest of your dev stack.
 | Profile | Checkpoint | Size | Tiers (GB) | Strategies (default first) |
 |---|---|---:|---|---|
 | `qwen36-35b` | `mlx-community/Qwen3.6-35B-A3B-4bit` | 20.4 GB | 10, 15 | `top4`, `top6`, `exact`, `fill71` |
+| `qwen4-35b` *(preview)*¹ | `mlx-community/Qwen4-35B-A3B-4bit-text` | 31.3 GB | 10, 15 | `top4`, `top6`, `top2`, `exact`, `fill71` |
 | `gemma4-26b` | `mlx-community/gemma-4-26b-a4b-it-4bit` | 15.3 GB | 6, 8, 10 | `top4`, `exact` |
 | `glm47-flash` | `mlx-community/GLM-4.7-Flash-4bit` | 16.9 GB | 10 | `top2`, `exact` |
 
+¹ **Qwen4-35B-A3B (`qwen4-35b`)** streams both its routed experts and its 11.5 GB n-gram lookup
+tables from SSD (1.51 GiB stays in RAM), running the 31–32 GB (56B-parameter) model in **7.7 GB
+peak RAM** (`23.5 tok/s` `top4`, `29.4 tok/s` `top2`, `16.4 tok/s` `exact`; `765 tok/s` prefill and
+`9.2 GB` peak RAM at 34.5k context on an external NVMe SSD). Because Qwen4 MoE is not in PyPI
+`mlx-lm` yet, see [Try Qwen4-35B-A3B (preview)](#try-qwen4-35b-a3b-preview) below for exact setup
+commands.
+
 The default tier is 10 GB and the default context limit is 65,536 (64K). All profiles are
 **text-only** (vision towers are skipped; image inputs return HTTP 400). Profiles live in
-[src/solera/profiles.toml](src/solera/profiles.toml). Each model keeps its own licence (Qwen3.6:
-Apache-2.0; GLM-4.7-Flash: MIT; Gemma 4: see its model card).
+[src/solera/profiles.toml](src/solera/profiles.toml). Each model keeps its own licence (Qwen3.6 /
+Qwen4: Apache-2.0; GLM-4.7-Flash: MIT; Gemma 4: see its model card).
 
 ### What the strategies (`top4`, `top2`, `top6`, `exact`, `fill71`) mean
 
@@ -103,11 +111,11 @@ during reply token generation when a router-picked expert isn't in the RAM pool:
 - **`exact`**: Reads every missing router pick from SSD. Output matches stock mlx-lm token for
   token, at slower decode speed (e.g. ~15–18 tok/s on Qwen3.6 10 GB; 9–13 tok/s on GLM-4.7-Flash).
 - **`top4` / `top6` / `top2` (`topN`, default)**: Only reads missing experts among the router's
-  highest-scoring *N* picks (default reads half: 4 of 8 for Qwen3.6 / Gemma 4, 2 of 4 for
+  highest-scoring *N* picks (default reads half: 4 of 8 for Qwen3.6 / Qwen4 / Gemma 4, 2 of 4 for
   GLM-4.7-Flash). Any lower-ranked miss is substituted with the best-scoring expert already in the
   RAM pool, and routing weights are computed over the experts actually used. Cuts SSD reads roughly
   in half for ~1.5–1.7× faster decode with minimal accuracy delta (see Benchmarks).
-- **`fill71`** *(Qwen3.6 only)*: Reads missing picks until the pool has been claimed within a
+- **`fill71`** *(Qwen3.6 / Qwen4)*: Reads missing picks until the pool has been claimed within a
   32-token window, then decodes strictly from resident experts.
 
 ## Install & quick start
@@ -124,6 +132,42 @@ uv run solera app qwen36-35b
 
 `--extra serve` installs FastAPI and uvicorn, which `serve` and `app` need. `run` works without
 them.
+
+### Try Qwen4-35B-A3B (preview)
+
+Qwen4-35B-A3B needs a newer `mlx-lm` build than the pinned PyPI release (`ml-explore/mlx-lm#2140` /
+`mlx-lm >= 0.33`). Until `mlx-lm` ships on PyPI, install it into the repo's venv and pass
+`--no-sync` to `uv run` (otherwise `uv run` reverts `mlx-lm` back to `uv.lock`):
+
+```bash
+# 1. Install Solera (skip --extra serve if you only want terminal `solera run`)
+git clone https://github.com/jhdcho/solera-llm && cd solera-llm
+uv sync --extra serve
+
+# 2. Install MLX + mlx-lm with Qwen4 MoE support (once mlx-lm >= 0.33 is on PyPI, just upgrade it)
+uv pip install "mlx>=0.32.4" \
+  "git+https://github.com/jundot/mlx-lm.git@7b35ab57159442082a64f0a8282ea61b4940cd17"
+
+# 3. Download a compatible 4-bit MLX checkpoint (~31.3 GB; skip if you already have one)
+#    Also works with mlx-community/Qwen4-35B-A3B-4bit or unsloth/Qwen4-35B-A3B-MLX-4bit.
+#    (GGUF and mlx-vlm oQ4e-mtp shard builds are not supported.)
+uv run --no-sync hf download mlx-community/Qwen4-35B-A3B-4bit-text \
+  --local-dir ~/models/Qwen4-35B-A3B-4bit
+
+# 4. Run in terminal (`solera run`) or browser UI (`solera app`) — pick ONE storage mode:
+# Option A: Shared copy (recommended first try — ~1.5 GB extra disk, 1 s setup, keeps your folder)
+uv run --no-sync solera run qwen4-35b --storage shared --from ~/models/Qwen4-35B-A3B-4bit
+
+# Option B: Fast copy (needs ~31 GB extra disk during setup, ~30 s; delete original folder after)
+uv run --no-sync solera run qwen4-35b --from ~/models/Qwen4-35B-A3B-4bit
+```
+
+- Swap `solera run` for `solera app` to open the browser UI at `http://127.0.0.1:11500/`, or
+  `solera serve` for OpenCode / OpenAI clients.
+- To store Solera's copy on an external SSD, add `--store-dir /Volumes/YourSSD/solera-models/qwen4-35b`
+  (or set `SOLERA_HOME=/Volumes/YourSSD/solera`).
+- After the first setup, later runs don't need `--from`:
+  `uv run --no-sync solera run qwen4-35b --storage shared` (or without `--storage shared` for fast).
 
 ## Get a model
 
@@ -151,32 +195,45 @@ source, and deletes the download.
 
 ### Use a checkpoint you already have
 
-Pass `--from <dir>` once to `run`, `app` or `serve`. Later runs find the copy without it.
+Download any `mlx-lm`-formatted checkpoint (from `mlx-community`, `unsloth`, LM Studio's MLX
+downloads, or your own `mlx_lm.convert` run) and pass `--from <dir>` once to `run`, `app` or
+`serve`. Solera packs or indexes it automatically and verifies the copy; later runs find it without
+`--from`.
 
 ```bash
-uv run solera run qwen36-35b --from ~/path/to/Qwen3.6-35B-A3B-4bit                   # fast copy
-uv run solera run qwen36-35b --storage shared --from ~/path/to/Qwen3.6-35B-A3B-4bit  # shared copy
+# Fast copy (packs experts.bin — plus ple.bin on Qwen4 — then you can delete the original download)
+uv run solera app qwen36-35b --from ~/path/to/Qwen3.6-35B-A3B-4bit
+uv run --no-sync solera app qwen4-35b --from ~/path/to/Qwen4-35B-A3B-4bit   # after Qwen4 mlx-lm step above
+
+# Shared copy (~1.3–1.5 GB extra disk; streams experts and Qwen4 PLE straight from your download)
+uv run solera app qwen36-35b --storage shared --from ~/path/to/Qwen3.6-35B-A3B-4bit
+uv run --no-sync solera app qwen4-35b --storage shared --from ~/path/to/Qwen4-35B-A3B-4bit
 ```
 
-The checkpoint must be in MLX format, as `mlx_lm.convert` writes it: the `mlx-community` repos
-above, or LM Studio's MLX downloads of them. Specifically:
+Any `run`, `app` or `serve` command accepts `--from` (plus `--store-dir <dir>` to place the Solera
+copy on another drive). The checkpoint must be in `mlx-lm` format (`mlx_lm.convert` layout):
 
 - `config.json` plus sharded `*.safetensors` with `model.safetensors.index.json`.
-- Routed experts stacked into one `[experts, …]` tensor per projection (mlx-lm's `switch_mlp`
-  layout).
-- Quantized experts: MLX affine quantization given in `config.json`'s `quantization` field, or
-  nvfp4/mxfp4/mxfp8. The tiers are sized for the 4-bit checkpoints listed above.
-- A `model_type` that the installed mlx-lm can build.
+- Routed experts stacked into one `[experts, …]` tensor per projection (`switch_mlp` layout). For
+  Qwen4, per-head PLE tables (`ngram_embedding.{0..15}.*`, as in `mlx-community/*-4bit`,
+  `mlx-community/*-4bit-text`, and `unsloth/Qwen4-35B-A3B-MLX-4bit`; `mlx-vlm`'s 128-shard
+  `shards.{0..127}` layout is not supported yet).
+- Quantized experts: MLX affine quantization in `config.json`'s `quantization` field (including
+  mixed-bit per-module overrides such as Unsloth's 8-bit core + 4-bit experts), or
+  `nvfp4`/`mxfp4`/`mxfp8`. The tiers are sized for 4-bit checkpoints.
+- A `model_type` that the installed `mlx-lm` can build (`qwen4-35b` currently needs an `mlx-lm`
+  build with `ml-explore/mlx-lm#2140` / `mlx-lm >= 0.33`).
 
 GGUF files, the original Hugging Face BF16/FP8 releases (one tensor per expert), and GPTQ/AWQ
-checkpoints don't work. Convert them with `mlx_lm.convert` first. `--from` doesn't check that the
-checkpoint matches the profile you name, so pass the right one.
+checkpoints don't work directly — convert them with `mlx_lm.convert --hf-path <repo> -q --q-bits 4`
+first. `--from` doesn't check that the checkpoint matches the profile you name, so pass the right
+one.
 
 | | Fast copy (default) | Shared copy (`--storage shared`) |
 |---|---|---|
-| What it writes | `experts.bin` with each expert as one page-aligned record, plus the core | Only the core and an index; experts are read from your checkpoint |
-| Extra disk | About the model's size | About 1.3 GB |
-| Speed | Full | Gemma 4 about the same; Qwen3.6 0.85× decode on short prompts, 0.92× at 20k tokens |
+| What it writes | `experts.bin` (one page-aligned record per expert; plus `ple.bin` on Qwen4) and `core.safetensors` | Only `core.safetensors` and an index; experts (and Qwen4 PLE) stream from your checkpoint |
+| Extra disk | About the model's text size (~18–31 GB) | ~1.3–1.5 GB |
+| Speed | Full (Qwen4 cold PLE ~2.8 ms/tok) | Gemma 4 about the same; Qwen3.6 0.85× short / 0.92× at 20k; Qwen4 cold PLE ~8–11 ms/tok, ~0.1 ms/tok warm |
 | Your checkpoint | Can be deleted afterwards | Must stay where it is, unchanged (checked on each open) |
 
 `--side` (shared only) also copies the scales and biases, about 6% of the expert bytes, so each
@@ -232,7 +289,8 @@ WebUI or any OpenAI SDK:
 
 - Base URL: `http://127.0.0.1:11500/v1`
 - API key: any string
-- Model: `<profile>:<strategy>`, e.g. `qwen36-35b:top4`, `gemma4-26b:top4`, `glm47-flash:top2`
+- Model: `<profile>:<strategy>`, e.g. `qwen36-35b:top4`, `qwen4-35b:top4`, `gemma4-26b:top4`,
+  `glm47-flash:top2`
 
 ```bash
 curl http://127.0.0.1:11500/v1/chat/completions \
@@ -272,10 +330,11 @@ loads a model on the first `/v1/models/load` or chat request that names one. `--
 
 ## How it works
 
-Solera loads the model with mlx-lm, then swaps each MoE layer's experts module for a pooled one.
-The remaining weights (attention, embeddings, norms, routers, shared experts and dense layers) are
-loaded from `core.safetensors` and stay in RAM: about 1.4 GB on Qwen3.6 and Gemma 4, 1.1 GB on
-GLM-4.7-Flash. Vision towers and MTP heads are skipped.
+Solera loads the model with mlx-lm, then swaps each MoE layer's experts module for a pooled one
+(and on Qwen4, also swaps layer 1's 11.5 GB n-gram lookup tables for a disk-backed, bit-exact row
+cache in `ple.bin`). The remaining weights (attention, embeddings, norms, routers, shared experts
+and dense layers) are loaded from `core.safetensors` and stay in RAM: about 1.4–1.5 GB on Qwen3.6,
+Qwen4 and Gemma 4, 1.1 GB on GLM-4.7-Flash. Vision towers and MTP heads are skipped.
 
 **Experts on disk (why not `mmap`, and SSD wear).** Standard `mmap` lets macOS pull the whole 20 GB
 checkpoint into page cache, starving other apps and causing swap thrashing. Instead, Solera opens
