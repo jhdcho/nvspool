@@ -35,11 +35,11 @@ import mlx.nn as nn
 if os.environ.get("PF_CPU"):
     mx.set_default_device(mx.cpu)
 
-from solera import adapters
-from solera.core import Runtime
-from solera.policy import Policy
-from solera.pooled import PooledSwitchGLU, make_pooled_block, make_split_hooks
-from solera.session import Session
+from nvspool import adapters
+from nvspool.core import Runtime
+from nvspool.policy import Policy
+from nvspool.pooled import PooledSwitchGLU, make_pooled_block, make_split_hooks
+from nvspool.session import Session
 from tests.test_prefetch import PrefetchStore
 from tests.test_small import stacked_of
 
@@ -289,7 +289,7 @@ def test_stock_bitwise(name):
 
 
 def test_layer_major(name):
-    from solera import layermajor as LM
+    from nvspool import layermajor as LM
     builder = FAMS[name][0]
     rng = np.random.default_rng(5)
     ids = rng.integers(0, 256, 150).tolist()
@@ -358,8 +358,8 @@ def test_packed(name):
     import tempfile
     from pathlib import Path
     from mlx.utils import tree_flatten
-    from solera import core
-    from solera.store import pack, verify
+    from nvspool import core
+    from nvspool.store import pack, verify
     builder, _, _, _, cap, _ = FAMS[name]
     m = builder()
     ids = np.random.default_rng(17).integers(0, 256, 90).tolist()

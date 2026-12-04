@@ -14,7 +14,7 @@ PF_CPU=1 uv run python -m tests.test_small
 ```
 
 Each file in `tests/` runs the same way (`python -m tests.<name>`). `tests/model/` needs a real
-model under `$SOLERA_HOME` and is run by hand.
+model under `$NVSPOOL_HOME` and is run by hand.
 
 ## Numbers
 

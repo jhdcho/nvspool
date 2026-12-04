@@ -36,7 +36,7 @@ from pathlib import Path
 
 import numpy as np
 
-from solera.inspect import PAGE, inspect
+from nvspool.inspect import PAGE, inspect
 
 PACK_VERSION = 1
 F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
@@ -88,7 +88,7 @@ def _write_core(spec, src, out, log, started):
     manifest's "core" entry. (Moved out of `pack` unchanged, so `index` writes the same file.)"""
     headers = {}
     for f in sorted(src.glob("*.safetensors")):
-        from solera.inspect import read_header
+        from nvspool.inspect import read_header
         headers[f.name] = read_header(f)
     core = set(spec.core_keys)
     entries, offset = {}, 0
@@ -111,7 +111,9 @@ def _write_core(spec, src, out, log, started):
         h_core.update(prefix)
         fds = {}
         for name, at, n in plan:
-            fd = fds.setdefault(name, _open_nocache(src / name))
+            fd = fds.get(name)
+            if fd is None:
+                fd = fds[name] = _open_nocache(src / name)
             buf = np.empty(n, dtype=np.uint8)
             _pread_full(fd, buf, at)
             dst.write(buf.data)
@@ -121,6 +123,73 @@ def _write_core(spec, src, out, log, started):
     log(f"core.safetensors: {len(entries)} tensors, {offset / 2**30:.3f} GiB, {time.time() - started:.0f}s")
 
     return {"file": "core.safetensors", "tensors": len(entries), "bytes": offset, "sha256": h_core.hexdigest()}
+
+
+def _write_ple(spec, src, out, log, started, chunk_rows=262144):
+    """ple.bin: per PLE layer, per head, per row, all parts back to back (zero padding)."""
+    ple_path = out / "ple.bin"
+    h_ple = hashlib.sha256()
+    layers_meta, file_off = [], 0
+    dst = _open_nocache(ple_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    src_fds = {}
+    try:
+        for L in spec.ple_layers:
+            heads_meta = []
+            for H in L.heads:
+                row_bytes = H.row_bytes
+                parts, within = [], 0
+                for s in H.slices:
+                    per = s.per_expert
+                    parts.append({"part": s.part, "key": s.key, "dtype": s.dtype, "shape": s.shape[1:],
+                                  "offset": within, "nbytes": per})
+                    within += per
+                head_off = file_off
+                for r0 in range(0, H.rows, chunk_rows):
+                    cnt = min(chunk_rows, H.rows - r0)
+                    block = np.empty((cnt, row_bytes), dtype=np.uint8)
+                    for s, p in zip(H.slices, parts):
+                        fd = src_fds.get(s.file)
+                        if fd is None:
+                            fd = src_fds[s.file] = _open_nocache(src / s.file)
+                        per = p["nbytes"]
+                        tmp = np.empty(cnt * per, dtype=np.uint8)
+                        _pread_full(fd, tmp, s.data_start + r0 * per)
+                        block[:, p["offset"]:p["offset"] + per] = tmp.reshape(cnt, per)
+                    mv = memoryview(block.reshape(-1))
+                    written = 0
+                    while written < len(mv):
+                        written += os.pwrite(dst, mv[written:], file_off + written)
+                    h_ple.update(mv)
+                    file_off += len(mv)
+                heads_meta.append({"head": H.head, "rows": H.rows, "row_bytes": row_bytes,
+                                   "offset": head_off, "bits": H.bits, "group_size": H.group_size,
+                                   "mode": H.mode, "parts": parts})
+            layers_meta.append({"layer": L.layer, "prefix": L.prefix, "heads": heads_meta})
+            log(f"ple.bin layer {L.layer}: {len(L.heads)} heads, {L.total_bytes / 2**30:.3f} GiB, "
+                f"{time.time() - started:.0f}s")
+    finally:
+        os.close(dst)
+        for fd in src_fds.values():
+            os.close(fd)
+    return {"file": "ple.bin", "bytes": file_off, "sha256": h_ple.hexdigest()}, layers_meta
+
+
+def _index_ple(spec):
+    layers_meta = []
+    for L in spec.ple_layers:
+        heads_meta = []
+        for H in L.heads:
+            parts, within = [], 0
+            for s in H.slices:
+                per = s.per_expert
+                parts.append({"part": s.part, "key": s.key, "dtype": s.dtype, "shape": s.shape[1:],
+                              "offset": within, "nbytes": per, "file": s.file, "src_start": s.data_start})
+                within += per
+            heads_meta.append({"head": H.head, "rows": H.rows, "row_bytes": H.row_bytes,
+                               "offset": None, "bits": H.bits, "group_size": H.group_size,
+                               "mode": H.mode, "parts": parts})
+        layers_meta.append({"layer": L.layer, "prefix": L.prefix, "heads": heads_meta})
+    return layers_meta
 
 
 def pack(checkpoint, out, log=print):
@@ -148,7 +217,9 @@ def pack(checkpoint, out, log=print):
             within = 0
             parts = []
             for s in L.slices:
-                fd = src_fds.setdefault(s.file, _open_nocache(src / s.file))
+                fd = src_fds.get(s.file)
+                if fd is None:
+                    fd = src_fds[s.file] = _open_nocache(src / s.file)
                 stacked = np.empty(s.nbytes, dtype=np.uint8)
                 _pread_full(fd, stacked, s.data_start)
                 per = s.per_expert
@@ -174,6 +245,10 @@ def pack(checkpoint, out, log=print):
         for fd in src_fds.values():
             os.close(fd)
 
+    ple_file_meta, ple_layers_meta = (
+        _write_ple(spec, src, out, log, started) if spec.ple_layers else (None, None)
+    )
+
     for name in COPY_FILES:
         if (src / name).exists():
             shutil.copy2(src / name, out / name)
@@ -195,6 +270,10 @@ def pack(checkpoint, out, log=print):
         "source_total_bytes": spec.total_bytes,
         "moe_layers": layers_meta,
     }
+    if ple_layers_meta is not None:
+        manifest["ple_file"] = ple_file_meta
+        manifest["ple_bytes"] = spec.ple_bytes
+        manifest["ple_layers"] = ple_layers_meta
     if spec.loop_config is not None:
         manifest["loop_config"] = spec.loop_config
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
@@ -278,6 +357,10 @@ def index(checkpoint, out, log=print, side=False):
         "routed_bytes": spec.routed_bytes, "skipped_bytes": spec.skipped_bytes,
         "source_total_bytes": spec.total_bytes, "moe_layers": layers_meta,
     }
+    if spec.ple_layers:
+        manifest["ple_file"] = {"layout": "source", "bytes": 0, "ple_bytes_in_source": spec.ple_bytes}
+        manifest["ple_bytes"] = spec.ple_bytes
+        manifest["ple_layers"] = _index_ple(spec)
     if spec.loop_config is not None:
         manifest["loop_config"] = spec.loop_config
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
@@ -315,20 +398,29 @@ def verify(packed, n=40, seed=0, log=print):
     src = Path(man["source"])
     report = {"records_checked": 0, "records_matching": 0, "mismatches": []}
 
-    # totals: core + experts = source - skipped (mtp, vision)
+    # totals: core + experts (+ ple) = source - skipped (mtp, vision)
     source_layout = man.get("layout") == "source"
+    ple_layers = man.get("ple_layers") or []
     expect = man["source_total_bytes"] - sum(man["skipped_bytes"].values())
     if source_layout:
         check_source(man)
-        got = man["core"]["bytes"] + sum(L["record_bytes"] for L in man["moe_layers"]) * man["experts"]
+        ple_got = sum(h["rows"] * h["row_bytes"] for L in ple_layers for h in L["heads"])
+        got = man["core"]["bytes"] + sum(L["record_bytes"] for L in man["moe_layers"]) * man["experts"] + ple_got
     else:
         padding = sum(l["stride"] - l["record_bytes"] for l in man["moe_layers"]) * man["experts"]
-        got = man["core"]["bytes"] + man["experts_file"]["bytes"] - padding
+        ple_got = (man.get("ple_file") or {}).get("bytes", 0)
+        got = man["core"]["bytes"] + man["experts_file"]["bytes"] - padding + ple_got
     report.update({"layout": man.get("layout", "packed"), "core_bytes": man["core"]["bytes"],
                    "experts_bytes": man["experts_file"]["bytes"],
+                   "ple_bytes": ple_got,
                    "skipped_bytes": man["skipped_bytes"], "source_total_bytes": man["source_total_bytes"],
                    "totals_match": got == expect,
                    "experts_file_on_disk": None if source_layout else (packed / "experts.bin").stat().st_size})
+    if ple_layers and not source_layout:
+        ple_disk = (packed / man["ple_file"]["file"]).stat().st_size
+        report["ple_file_on_disk"] = ple_disk
+        if ple_disk != man["ple_file"]["bytes"]:
+            report["totals_match"] = False
 
     # core: every tensor equal to the source tensor of the same name
     core = mx.load(str(packed / "core.safetensors"))
@@ -376,8 +468,40 @@ def verify(packed, n=40, seed=0, log=print):
         os.close(fd)
     if store is not None:
         store.close()
+    ple_ok = 0
+    ple_checked = 0
+    if ple_layers:
+        from nvspool.inspect import read_header
+        from nvspool.ple import PleStore
+
+        ple_store = PleStore(packed, man, threads=1, cache_mb=0)
+        hdr_cache = {}
+        try:
+            for _ in range(n):
+                L = rng.choice(ple_layers)
+                H = rng.choice(L["heads"])
+                row = rng.randrange(H["rows"])
+                have = ple_store.read_row_bytes(L["layer"], H["head"], row)
+                ok = True
+                for p in H["parts"]:
+                    fname = p.get("file") or index[p["key"]]
+                    if fname not in hdr_cache:
+                        hdr_cache[fname] = read_header(src / fname)
+                    start, hdr = hdr_cache[fname]
+                    a, _ = hdr[p["key"]]["data_offsets"]
+                    want = _pread_bytes(src / fname, start + a + row * p["nbytes"], p["nbytes"]).tobytes()
+                    if want != have[p["offset"]:p["offset"] + p["nbytes"]]:
+                        ok = False
+                        report["mismatches"].append({"ple_layer": L["layer"], "head": H["head"],
+                                                     "row": row, "part": p["part"]})
+                ple_checked += 1
+                ple_ok += ok
+        finally:
+            ple_store.close()
+        report["ple_rows_checked"] = ple_checked
+        report["ple_rows_matching"] = ple_ok
     report["passed"] = (report["records_matching"] == n and report["totals_match"]
-                        and core_ok == len(sample_core))
+                        and core_ok == len(sample_core) and ple_ok == ple_checked)
     log(json.dumps(report, indent=1))
     return report
 

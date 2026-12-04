@@ -1,9 +1,9 @@
-"""Download or locate an MLX 4-bit checkpoint and prepare it for Solera.
+"""Download or locate an MLX 4-bit checkpoint and prepare it for NVSpool.
 
-    solera pull qwen36-35b                         # download (or reuse verified local copy) + fast pack + verify
-    solera pull gemma4-26b --storage shared        # download + index (~1.3 GB, keeps standard format)
-    solera pull qwen36-35b --find                  # search LM Studio / HF cache for an existing copy
-    solera pull qwen36-35b --download-only         # download standard checkpoint only (no pack/index)
+    nvspool pull qwen36-35b                         # download (or reuse verified local copy) + fast pack + verify
+    nvspool pull gemma4-26b --storage shared        # download + index (~1.3 GB, keeps standard format)
+    nvspool pull qwen36-35b --find                  # search LM Studio / HF cache for an existing copy
+    nvspool pull qwen36-35b --download-only         # download standard checkpoint only (no pack/index)
 """
 
 import argparse
@@ -13,8 +13,8 @@ import re
 import shutil
 from pathlib import Path
 
-from solera import storage
-from solera.profile import home, resolve
+from nvspool import storage
+from nvspool.profile import home, resolve
 
 
 def _default_search_roots():
@@ -93,7 +93,7 @@ def _is_complete_checkpoint(d):
 
 
 def find_existing(profile, search_roots=None):
-    """Search standard local model folders (LM Studio, Hugging Face cache, $SOLERA_HOME/downloads)
+    """Search standard local model folders (LM Studio, Hugging Face cache, $NVSPOOL_HOME/downloads)
     for a verified 4-bit indexed checkpoint matching `profile`'s family and checkpoint identity."""
     want = set(profile.model_types or ())
     if not want:
@@ -155,7 +155,7 @@ def pull(
     free_gb_fn=_free_gb,
     log=print,
 ):
-    """Download (or reuse) a checkpoint for `model` and set up Solera's fast or shared store."""
+    """Download (or reuse) a checkpoint for `model` and set up NVSpool's fast or shared store."""
     p = resolve(model)
     if storage_mode not in storage.STORAGES:
         raise SystemExit(f"--storage {storage_mode!r}: use fast or shared")
@@ -217,15 +217,16 @@ def pull(
 
 def main(argv):
     ap = argparse.ArgumentParser(
-        prog="solera pull",
-        description="Download (or locate) a 4-bit MLX checkpoint and prepare it for `solera run` / `solera app` / `solera serve`.",
+        prog="nvspool pull",
+        description="Download (or locate) a 4-bit MLX checkpoint and prepare it for `nvspool run` / `nvspool app` / `nvspool serve`.",
     )
-    ap.add_argument("model", nargs="?", default="qwen36-35b", help="profile name (qwen36-35b, gemma4-26b, glm47-flash)")
+    ap.add_argument("model", nargs="?", default="qwen36-35b",
+                    help="profile name (qwen36-35b, qwen4-35b, gemma4-26b, glm47-flash)")
     ap.add_argument("--repo", help="override Hugging Face repository id")
     ap.add_argument("--revision", help="pin a specific Hugging Face commit or tag")
     ap.add_argument("--storage", choices=storage.STORAGES, default="fast",
                     help="fast (default): pack experts.bin for full speed. shared: keep standard checkpoint, ~1.3 GB index")
-    ap.add_argument("--store-dir", metavar="DIR", help="where to write Solera's model directory")
+    ap.add_argument("--store-dir", metavar="DIR", help="where to write NVSpool's model directory")
     ap.add_argument("--download-dir", metavar="DIR", help="where to download the standard Hugging Face checkpoint")
     ap.add_argument("--side", action="store_true", help="shared: also pack scales and biases (~6%%) for fewer reads")
     ap.add_argument("--keep-download", action="store_true", help="fast: keep the downloaded checkpoint after packing")

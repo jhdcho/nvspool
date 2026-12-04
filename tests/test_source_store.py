@@ -29,9 +29,9 @@ if os.environ.get("PF_CPU"):
 
 from mlx.utils import tree_flatten
 
-from solera import core
-from solera import layermajor as LM
-from solera.store import ExpertStore, index, pack, verify
+from nvspool import core
+from nvspool import layermajor as LM
+from nvspool.store import ExpertStore, index, pack, verify
 from tests.test_families import FAMS, NEW, TINY_CFG, peak, rt_greedy, stock_greedy
 
 

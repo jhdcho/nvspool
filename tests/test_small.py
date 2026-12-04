@@ -17,8 +17,8 @@ try:
 except ImportError:
     from mlx_lm.models.switch_layers import SwitchGLU
 
-from solera.adapters import QwenSoftmax
-from solera.pooled import PooledSwitchGLU
+from nvspool.adapters import QwenSoftmax
+from nvspool.pooled import PooledSwitchGLU
 
 
 class Args:

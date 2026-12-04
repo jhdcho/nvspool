@@ -1,10 +1,10 @@
 """Storage options for `run` and `serve`.
 
-    fast    Solera's own copy (packed: experts.bin). Full speed; about the model's size on disk.
+    fast    NVSpool's own copy (packed: experts.bin). Full speed; about the model's size on disk.
     shared  Reads the experts from the standard checkpoint you already have (indexed, layout
-            "source"); Solera keeps only the core (about 1.3 GB). Other apps keep using the same files.
+            "source"); NVSpool keeps only the core (about 1.3 GB). Other apps keep using the same files.
 
-CLI and server default: fast. `--from <path>` names a checkpoint, or a model directory Solera
+CLI and server default: fast. `--from <path>` names a checkpoint, or a model directory NVSpool
 already made:
 - --from a fast copy or a shared directory: used as it is, whatever --storage says.
 - --from a checkpoint, --storage fast: packs it into the profile's directory (made once, then reused).
@@ -20,7 +20,7 @@ STORAGES = ("fast", "shared")
 
 
 def kind(d):
-    """'fast', 'shared' or None (not a model directory Solera made)."""
+    """'fast', 'shared' or None (not a model directory NVSpool made)."""
     d = Path(d)
     m = d / "manifest.json"
     if not (m.is_file() and (d / "core.safetensors").is_file()):
@@ -28,7 +28,12 @@ def kind(d):
     man = json.loads(m.read_text())
     if man.get("layout", "packed") == "source":
         return "shared"
-    return "fast" if (d / "experts.bin").is_file() else None
+    if not (d / "experts.bin").is_file():
+        return None
+    ple = man.get("ple_file") or {}
+    if ple.get("file") and not (d / ple["file"]).is_file():
+        return None
+    return "fast"
 
 
 def _same_source(d, src):
@@ -58,7 +63,7 @@ def discover_stores(models_dirs=None, storage="fast", profiles=None, overrides=N
     Returns an ordered dict {profile_name: entry} with validated store paths.
     overrides: optional {profile_name: store_path} for an explicitly provided --from/--store-dir.
     """
-    from solera.profile import PROFILES, list_names, resolve
+    from nvspool.profile import PROFILES, list_names, resolve
     prof_path = profiles or PROFILES
     alt = "shared" if storage == "fast" else "fast"
     roots = []
@@ -104,7 +109,7 @@ def discover_stores(models_dirs=None, storage="fast", profiles=None, overrides=N
 
 def ensure(profile, storage="fast", src=None, out=None, side=False, log=print):
     """The model directory to open for this profile and choice; makes it when needed."""
-    from solera.store import check_source, index, pack, verify
+    from nvspool.store import check_source, index, pack, verify
     if storage not in STORAGES:
         raise SystemExit(f"--storage {storage!r}: use fast or shared")
     if src is not None and kind(src):
@@ -151,10 +156,10 @@ def ensure(profile, storage="fast", src=None, out=None, side=False, log=print):
 
 def add_args(ap):
     ap.add_argument("--storage", choices=STORAGES, default="fast",
-                    help="fast (default): Solera's own copy, full speed. shared: read the standard files in "
+                    help="fast (default): NVSpool's own copy, full speed. shared: read the standard files in "
                          "--from directly, about 1.3 GB, may be slower")
     ap.add_argument("--from", dest="src", metavar="PATH",
-                    help="a checkpoint you already have (LM Studio, Hugging Face cache, a folder), or a copy Solera made")
+                    help="a checkpoint you already have (LM Studio, Hugging Face cache, a folder), or a copy NVSpool made")
     ap.add_argument("--store-dir", metavar="DIR", help="where to make the copy (default: the profile's directory; "
                                                        "shared adds -shared)")
     ap.add_argument("--side", action="store_true", help="shared: also copy scales and biases (about 6%%) for fewer reads")

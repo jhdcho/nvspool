@@ -1,4 +1,4 @@
-"""Minimal, 100%-offline baseline web chat UI served at `GET /` by `solera serve` / `solera app`.
+"""Minimal, 100%-offline baseline web chat UI served at `GET /` by `nvspool serve` / `nvspool app`.
 
 Zero external scripts, fonts, or CDN calls: everything stays on 127.0.0.1.
 Supports preloaded models with live switching (preserving chat context), wrapper (lazy-load)
@@ -11,7 +11,7 @@ BASELINE_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Solera — Local Chat</title>
+<title>NVSpool — Local Chat</title>
 <style>
   :root {
     color-scheme: light dark;
@@ -286,7 +286,7 @@ BASELINE_HTML = """<!doctype html>
 <div class="workspace">
   <header>
     <button type="button" class="sidebar-toggle" id="sidebarToggle" title="Toggle chat history">☰</button>
-    <h1>Solera</h1>
+    <h1>NVSpool</h1>
     <select id="model" title="Model and strategy"></select>
     <button id="unload" type="button" hidden title="Unload current model to free RAM">Unload</button>
     <span class="stats" id="stats">Local · 127.0.0.1</span>
@@ -301,7 +301,7 @@ BASELINE_HTML = """<!doctype html>
     <div class="composer-card">
       <div class="chips" id="fileChips" hidden></div>
       <form id="form">
-        <textarea id="input" rows="1" placeholder="Message Solera… (Enter to send, Shift+Enter for newline)"></textarea>
+        <textarea id="input" rows="1" placeholder="Message NVSpool… (Enter to send, Shift+Enter for newline)"></textarea>
         <div class="composer-bar">
           <div class="bar-left">
             <input type="file" id="fileInput" multiple hidden>
@@ -361,7 +361,7 @@ BASELINE_HTML = """<!doctype html>
   </div>
   <p class="note">Applies immediately without reloading weights. KV cache grows dynamically with prompt length; larger active contexts use more RAM.</p>
   <h3>Web Search (Opt-in)</h3>
-  <p class="note">Web search is off by default. Configure a provider below (saved locally to <code>~/.solera/web.toml</code> with <code>0600</code> permissions) or via <code>SOLERA_WEB_PROVIDER</code>. Attached local files are never sent to search providers.</p>
+  <p class="note">Web search is off by default. Configure a provider below (saved locally to <code>~/.nvspool/web.toml</code> with <code>0600</code> permissions) or via <code>NVSPOOL_WEB_PROVIDER</code>. Attached local files are never sent to search providers.</p>
   <div class="field">
     <label for="webProvider">Provider</label>
     <select id="webProvider">
@@ -388,7 +388,7 @@ BASELINE_HTML = """<!doctype html>
   </div>
 </dialog>
 <script>
-const STORAGE_KEY = "solera.chatHistory.v1";
+const STORAGE_KEY = "nvspool.chatHistory.v1";
 const MAX_CHATS = 50;
 
 const sidebar = document.getElementById("sidebar");
@@ -796,7 +796,7 @@ function updateControls() {
     emptyTitle.textContent = "Select a model to load";
     emptyBody.textContent = modelSel.options.length > 1
       ? "Pick any installed model in the top menu. Only one model is held in RAM at a time."
-      : "No ready models found yet. Run solera pull <model> or pass --models-dir.";
+      : "No ready models found yet. Run nvspool pull <model> or pass --models-dir.";
   } else {
     emptyTitle.textContent = "Local MoE chat";
     emptyBody.innerHTML = "Everything runs on this Mac via <code>/v1/chat/completions</code>. Nothing leaves your machine unless you enable Web.";
@@ -1278,18 +1278,18 @@ form.addEventListener("submit", async (e) => {
         if (raw === "[DONE]") continue;
         const obj = JSON.parse(raw);
         if (obj.error) throw new Error(obj.error.message || "server error");
-        if (obj.solera_status && epoch === chatEpoch) {
+        if (obj.nvspool_status && epoch === chatEpoch) {
           ui.statusEl.hidden = false;
-          ui.statusEl.textContent = obj.solera_status.detail || obj.solera_status.stage || "";
+          ui.statusEl.textContent = obj.nvspool_status.detail || obj.nvspool_status.stage || "";
           scrollToBottom();
         }
-        if (Array.isArray(obj.solera_sources) && obj.solera_sources.length && epoch === chatEpoch) {
-          turnSources = obj.solera_sources;
+        if (Array.isArray(obj.nvspool_sources) && obj.nvspool_sources.length && epoch === chatEpoch) {
+          turnSources = obj.nvspool_sources;
           renderSourcesInto(ui.sourcesEl, turnSources);
           scrollToBottom();
         }
-        if (obj.solera_stats && epoch === chatEpoch) {
-          turnStats = obj.solera_stats;
+        if (obj.nvspool_stats && epoch === chatEpoch) {
+          turnStats = obj.nvspool_stats;
           renderTurnStatsInto(ui.statsEl, turnStats);
           scrollToBottom();
         }

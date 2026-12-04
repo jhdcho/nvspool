@@ -15,6 +15,7 @@ from pathlib import Path
 DTYPE_BYTES = {"U32": 4, "U8": 1, "I8": 1, "BF16": 2, "F16": 2, "F32": 4, "I32": 4, "U16": 2, "I64": 8}
 PAGE = 16384
 SKIP_FILES = ("mtp.safetensors",)  # multi-token-prediction head: off in this runtime
+SKIP_MTP_PREFIXES = ("mtp.", "model.mtp.")
 SKIP_PREFIXES = ("vision_tower.", "model.visual.", "model.vision_tower.", "embed_vision.",
                  "multi_modal_projector.", "audio_tower.", "embed_audio.")  # text only; mlx-lm's sanitize drops these too
 EXPERT_ATTRS = ("switch_mlp", "experts", "switch_glu")
@@ -22,6 +23,7 @@ SUFFIX_ORDER = ("weight", "global_scale", "scales", "biases", "bias")
 
 # family -> router adapter that knows it (Level 2). Families absent here get Level 1 (exact only).
 ADAPTERS = {"qwen3_5_moe": "qwen_softmax", "qwen3_moe": "qwen_softmax", "qwen3_next": "qwen_softmax",
+            "qwen4_moe": "qwen4_softmax", "qwen4_exp": "qwen4_softmax",
             "glm4_moe_lite": "glm_sigmoid", "gemma4": "gemma4_router", "gemma4_text": "gemma4_router",
             "inkling2": "inkling2_sigmoid", "inkling2_loop": "inkling2_sigmoid"}
 
@@ -73,6 +75,35 @@ class LayerSpec:
 
 
 @dataclass
+class PleHeadSpec:
+    head: int
+    rows: int
+    slices: list = field(default_factory=list)   # Slice (shape = [rows, ...]), fixed order
+    bits: int = 0
+    group_size: int = 0
+    mode: str = "affine"
+
+    @property
+    def row_bytes(self):
+        return sum(s.per_expert for s in self.slices)
+
+    @property
+    def total_bytes(self):
+        return sum(s.nbytes for s in self.slices)
+
+
+@dataclass
+class PleLayerSpec:
+    layer: int
+    prefix: str                     # e.g. model.layers.1.ple.ple_embedding
+    heads: list = field(default_factory=list)    # list[PleHeadSpec], head 0..H-1
+
+    @property
+    def total_bytes(self):
+        return sum(h.total_bytes for h in self.heads)
+
+
+@dataclass
 class Spec:
     checkpoint: str
     model_type: str
@@ -90,6 +121,8 @@ class Spec:
     total_bytes: int
     core_keys: list
     loop_config: dict = None
+    ple_layers: list = field(default_factory=list)
+    ple_bytes: int = 0
 
     def to_json(self):
         d = asdict(self)
@@ -98,6 +131,25 @@ class Spec:
 
 def _text_config(config):
     return config.get("text_config", config)
+
+
+def _ple_head_quant(prefix, head, slices, quant, default_bits, default_group):
+    by_part = {s.part: s for s in slices}
+    w = by_part.get("weight")
+    sc = by_part.get("scales")
+    if w is None or sc is None:
+        return 16, 0, "none"
+    if sc.dtype == "U8":
+        if w.shape[-1] == 2 * sc.shape[-1]:
+            return 4, 16, "nvfp4"
+        if w.shape[-1] == 4 * sc.shape[-1]:
+            return 4, 32, "mxfp4"
+        if w.shape[-1] == 8 * sc.shape[-1]:
+            return 8, 32, "mxfp8"
+        raise ValueError(f"{prefix}.ngram_embedding.{head}: unsupported U8-scale quantization {w.shape} / {sc.shape}")
+    key = f"{prefix}.ngram_embedding.{head}"
+    q = quant.get(key) if isinstance(quant.get(key), dict) else quant
+    return int(q.get("bits", default_bits)), int(q.get("group_size", default_group)), str(q.get("mode", "affine"))
 
 
 def _layer_quant(spec, quant, default_bits, default_group):
@@ -134,8 +186,11 @@ def inspect(checkpoint):
     files = sorted(p for p in root.glob("*.safetensors"))
     routed_re = re.compile(r"^(?P<prefix>.*\.layers\.(?P<layer>\d+)\.[^.]+)\.(?P<attr>%s)\.(?P<part>[^.]+\.(%s))$"
                            % ("|".join(EXPERT_ATTRS), "|".join(SUFFIX_ORDER)))
+    ple_re = re.compile(r"^(?P<prefix>.*\.layers\.(?P<layer>\d+)\.ple\.ple_embedding)\.ngram_embedding\.(?P<head>\d+)\.(?P<part>%s)$"
+                        % "|".join(SUFFIX_ORDER))
     by_layer = {}
-    core_keys, core_bytes, routed_bytes, total = [], 0, 0, 0
+    ple_by_layer = {}
+    core_keys, core_bytes, routed_bytes, ple_bytes, total = [], 0, 0, 0, 0
     skipped = {}
     for path in files:
         start, header = read_header(path)
@@ -145,6 +200,9 @@ def inspect(checkpoint):
             total += nbytes
             if path.name in SKIP_FILES:
                 skipped[path.name] = skipped.get(path.name, 0) + nbytes
+                continue
+            if key.startswith(SKIP_MTP_PREFIXES):
+                skipped["mtp_layers"] = skipped.get("mtp_layers", 0) + nbytes
                 continue
             if key.startswith(SKIP_PREFIXES):
                 skipped["vision_tower"] = skipped.get("vision_tower", 0) + nbytes
@@ -162,6 +220,25 @@ def inspect(checkpoint):
                 routed_bytes += nbytes
                 if nbytes % experts:
                     raise ValueError(f"{key}: {nbytes} bytes not divisible by {experts} experts")
+                continue
+            pm = ple_re.match(key)
+            if pm and info["shape"] and len(info["shape"]) >= 2:
+                layer = int(pm["layer"])
+                if layer >= layers:
+                    skipped["mtp_layers"] = skipped.get("mtp_layers", 0) + nbytes
+                    continue
+                head = int(pm["head"])
+                rows = int(info["shape"][0])
+                if nbytes % rows:
+                    raise ValueError(f"{key}: {nbytes} bytes not divisible by {rows} rows")
+                pl = ple_by_layer.setdefault(layer, (pm["prefix"], {}))
+                if pl[0] != pm["prefix"]:
+                    raise ValueError(f"layer {layer}: mixed PLE prefixes {pl[0]} vs {pm['prefix']}")
+                hs = pl[1].setdefault(head, PleHeadSpec(head, rows))
+                if hs.rows != rows:
+                    raise ValueError(f"{key}: row count {rows} != {hs.rows}")
+                hs.slices.append(Slice(key, pm["part"], path.name, start + a, nbytes, info["shape"], info["dtype"]))
+                ple_bytes += nbytes
             else:
                 core_keys.append(key)
                 core_bytes += nbytes
@@ -173,6 +250,18 @@ def inspect(checkpoint):
         # Fixed order inside a record: weights, global_scale (4B aligned), scales, biases, bias; projections by name.
         spec.slices.sort(key=lambda s: (SUFFIX_ORDER.index(s.part.split(".")[1]), s.part))
         spec.bits, spec.group_size, spec.mode = _layer_quant(spec, quant, default_bits, default_group)
+    ple_layers = []
+    for layer in sorted(ple_by_layer):
+        prefix, heads_map = ple_by_layer[layer]
+        heads = []
+        for h_idx in sorted(heads_map):
+            hs = heads_map[h_idx]
+            hs.slices.sort(key=lambda s: SUFFIX_ORDER.index(s.part))
+            hs.bits, hs.group_size, hs.mode = _ple_head_quant(prefix, h_idx, hs.slices, quant, default_bits, default_group)
+            heads.append(hs)
+        if [h.head for h in heads] != list(range(len(heads))):
+            raise ValueError(f"layer {layer}: non-contiguous PLE head indices {[h.head for h in heads]}")
+        ple_layers.append(PleLayerSpec(layer, prefix, heads))
     dense_first = int(tc.get("first_k_dense_replace") or 0)    # GLM / DeepSeek: the first k layers are dense
     if (len(moe) != layers - dense_first and tc.get("decoder_sparse_step", 1) == 1
             and not tc.get("mlp_only_layers")):
@@ -185,6 +274,7 @@ def inspect(checkpoint):
         moe_layers=moe, core_bytes=core_bytes, routed_bytes=routed_bytes,
         skipped_bytes=skipped, total_bytes=total, core_keys=core_keys,
         loop_config=tc.get("loop_config"),
+        ple_layers=ple_layers, ple_bytes=ple_bytes,
     )
 
 
@@ -193,10 +283,13 @@ def fit_report(spec, context_tokens=32768, kv_bytes_per_token=20480, overhead=1.
     mean_expert = sum(per_expert) / len(per_expert)
     n = len(spec.moe_layers)
     lines = []
-    share = spec.routed_bytes / (spec.routed_bytes + spec.core_bytes)
-    lines.append(("Routed share of weights", f"{100 * share:.1f}%"))
+    offloaded = spec.routed_bytes + spec.ple_bytes
+    share = offloaded / (offloaded + spec.core_bytes)
+    lines.append(("Offloaded share of weights" if spec.ple_bytes else "Routed share of weights", f"{100 * share:.1f}%"))
     lines.append(("Bytes per expert", f"{mean_expert:,.0f}" + ("" if len(set(per_expert)) == 1 else " (varies by layer)")))
     lines.append(("Routed store", f"{spec.routed_bytes / 2**30:.3f} GiB"))
+    if spec.ple_bytes:
+        lines.append(("PLE store (offloaded)", f"{spec.ple_bytes / 2**30:.3f} GiB"))
     lines.append(("Core (always-on, text)", f"{spec.core_bytes / 2**30:.3f} GiB"))
     lines.append(("Bytes used per token (exact floor)", f"{spec.picks * n * mean_expert / 1e6:.1f} MB"))
     ctx = context_tokens * kv_bytes_per_token
@@ -206,7 +299,7 @@ def fit_report(spec, context_tokens=32768, kv_bytes_per_token=20480, overhead=1.
         cap = int((gb * 1e9 - spec.core_bytes - ctx - overhead) // (n * mean_expert))
         cap = max(0, min(cap, spec.experts))
         lines.append((f"Cap at {gb} GB", f"{cap} per layer" + (" (all experts)" if cap == spec.experts else "")))
-    full = spec.core_bytes + spec.routed_bytes
+    full = spec.core_bytes + offloaded
     picked = spec.picks / spec.experts
     if share < 0.7:
         verdict = "unsuitable: most weights are always-on"

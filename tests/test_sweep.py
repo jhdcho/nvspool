@@ -17,12 +17,12 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models import qwen3_next
 
-from solera.adapters import QwenSoftmax
-from solera.core import Runtime
-from solera.policy import Policy
-from solera.pooled import PooledSwitchGLU, make_pooled_block
-from solera.session import Session
-from solera.sweep import RECENT
+from nvspool.adapters import QwenSoftmax
+from nvspool.core import Runtime
+from nvspool.policy import Policy
+from nvspool.pooled import PooledSwitchGLU, make_pooled_block
+from nvspool.session import Session
+from nvspool.sweep import RECENT
 from tests.test_small import Args, stacked_of, stock_block
 
 

@@ -1,6 +1,6 @@
 # Model profiles. CLI flags override these.
 # A model name may carry the strategy as a tag: qwen36-35b:top4, qwen36-35b:exact, ...
-# `packed` is the model's fast copy. A relative path is under $SOLERA_HOME (default ~/.solera);
+# `packed` is the model's fast copy. A relative path is under $NVSPOOL_HOME (default ~/.nvspool);
 # the shared copy (--storage shared) is the same path with "-shared" added.
 
 [qwen36-35b]
@@ -15,7 +15,7 @@ prefix_entries = 6       # each request stores two entries (prompt snapshot, pro
 window = 32              # used by fill71
 context = 65536
 chunk = 2048             # prefill chunk; same speed as 4,096 with 0.2-0.3 GB less memory
-attn_budget_mb = 256     # bound prefill attention scores (src/solera/attention.py); 0 = stock
+attn_budget_mb = 256     # bound prefill attention scores (src/nvspool/attention.py); 0 = stock
 prefill = "layer_major"  # each expert read once per prompt; chunk_major = one sweep per chunk
 prefill_overlap = true   # read the next expert group while computing this one
 prefill_deterministic = true   # fixed-order expert sums: the same prompt gives the same result every run
@@ -24,6 +24,31 @@ decode_prefetch = 4      # reply tokens: read layer l+1's predicted top k during
 thinking = false
 path = "C"               # slot tensors + batched gather_qmm
 fast_decode = true       # one copy per expert, one sync per layer; ignored on paths A and B
+
+[qwen4-35b]
+repo = "mlx-community/Qwen4-35B-A3B-4bit-text"
+size_gb = 31.3
+model_types = ["qwen4_moe", "qwen4_exp"]
+packed = "models/qwen4-35b"
+strategies = ["exact", "top6", "top4", "top2", "fill71"]
+strategy = "top4"
+ram_gb = 10
+tiers = { "10" = 71, "15" = 136 }
+prefix_cache_gb = 1.0
+prefix_entries = 6
+window = 32
+context = 65536
+chunk = 2048
+attn_budget_mb = 256
+prefill = "layer_major"
+prefill_macro_chunk = 8192     # 4-stream hyper-connection residual is 4x wider; cap cross-layer H to ~134 MB
+prefill_overlap = true
+prefill_deterministic = true
+prefetch_min = 4096
+decode_prefetch = 4
+thinking = false
+path = "C"
+fast_decode = true
 
 [gemma4-26b]
 repo = "mlx-community/gemma-4-26b-a4b-it-4bit"
