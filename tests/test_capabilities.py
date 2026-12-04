@@ -339,7 +339,11 @@ def _test_web_and_server():
                     r_bad = asyncio.run(routes[("POST", "/v1/chat/completions")](FakeReq(bad)))
                     assert r_bad.status_code == 400, (bad, r_bad.status_code)
 
-                # Non-streaming reasoning_content
+                # Non-streaming reasoning_content + Qwen4 reasoning_effort="off" accepted
+                r_off = asyncio.run(routes[("POST", "/v1/chat/completions")](
+                    FakeReq({"model": "qwen36-35b", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "off"})
+                ))
+                assert isinstance(r_off, dict) and r_off["choices"][0]["message"]["content"] == "Hello!"
                 r_think = asyncio.run(routes[("POST", "/v1/chat/completions")](
                     FakeReq({"model": "qwen36-35b", "messages": [{"role": "user", "content": "hi"}], "thinking": True})
                 ))

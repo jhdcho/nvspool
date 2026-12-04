@@ -286,6 +286,8 @@ class Runtime:
         self.policy.begin_request()
         self.missing, self.waiting_layers = [], []
         self.sweep_stats = {"chunks": 0, "groups": 0, "experts_read": 0, "union": 0}
+        if getattr(self, "ple_store", None) is not None:
+            self.ple_store.reset_stats()
 
     def begin_chunk(self, pos, n):
         """A prompt chunk of n tokens starting at position pos (milestone 3). Prompt positions

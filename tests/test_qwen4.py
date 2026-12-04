@@ -208,8 +208,29 @@ class TestQwen4(unittest.TestCase):
         self.assertEqual(seen[-2]["reasoning_effort"], "high")
         eng.render([{"role": "user", "content": "hi"}], thinking=True, reasoning_effort="medium")
         self.assertEqual(seen[-2]["reasoning_effort"], "high")
+        eng.render([{"role": "user", "content": "hi"}], thinking=True, reasoning_effort="minimal")
+        self.assertEqual(seen[-2]["reasoning_effort"], "low")
+        eng.render([{"role": "user", "content": "hi"}], thinking=True, reasoning_effort="max")
+        self.assertEqual(seen[-2]["reasoning_effort"], "xhigh")
         eng.render([{"role": "user", "content": "hi"}], reasoning_effort="off")
         self.assertEqual(seen[-2]["reasoning_effort"], "off")
+
+    def test_ple_stats_reset_per_request_keeping_cache(self):
+        """begin_request() resets per-request PLE counters without dropping the LRU row cache."""
+        prompt = [5, 11, 17, 23, 31, 40, 9, 14, 27]
+        rt = self._open_rt(self.packed_dir, cap=8, strategy="exact", fast=True)
+        try:
+            sess = Session(rt, chunk=4, eos={2})
+            sess.generate(prompt, max_new=3, temp=0.0, keep=False)
+            s1 = rt.request_stats()["ple"]
+            self.assertGreater(s1["misses"], 0)
+            sess.generate(prompt, max_new=3, temp=0.0, keep=False)
+            s2 = rt.request_stats()["ple"]
+            self.assertEqual(s2["lookups"], s1["lookups"])
+            self.assertGreater(s2["hits"], 0)
+            self.assertEqual(s2["misses"], 0)
+        finally:
+            rt.close()
 
     def test_inspect_and_verify_both_layouts(self):
         spec = inspect_ckpt(self.ckpt)

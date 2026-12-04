@@ -312,7 +312,7 @@ class Engine:
                 kw["reasoning_effort"] = "off" if qwen4_efforts else "none"
             elif eff is not None:
                 if qwen4_efforts:
-                    kw["reasoning_effort"] = {"none": "off", "medium": "high"}.get(eff, eff)
+                    kw["reasoning_effort"] = {"none": "off", "minimal": "low", "medium": "high", "max": "xhigh"}.get(eff, eff)
                 else:
                     kw["reasoning_effort"] = {"off": "none", "xhigh": "high"}.get(eff, eff)
             else:
