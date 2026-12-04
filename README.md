@@ -10,9 +10,17 @@ You can use it three ways: as an OpenAI-compatible server on `127.0.0.1:11500` (
 Continue, Open WebUI or any OpenAI SDK), as an offline browser chat app served from the same port,
 or as a terminal chat.
 
-Status: 0.1, in development. Apple silicon only. Built on MLX 0.32.2 and mlx-lm 0.31.3 (pinned to
-match the benchmark runs). Tested on an M4 Max with 36 GB; 16 GB is the intended minimum and hasn't
-been tested yet.
+[Benchmarks](#benchmarks) · [Models & strategies](#models--strategies) · [Install](#install--quick-start) · [Get a model](#get-a-model) · [Qwen4 preview](#try-qwen4-35b-a3b-preview) · [Run & API](#run) · [How it works](#how-it-works)
+
+**Built on Apple MLX:** NVSpool runs directly on Apple's [MLX](https://github.com/ml-explore/mlx)
+and [mlx-lm](https://github.com/ml-explore/mlx-lm) (not llama.cpp/GGUF) to take advantage of Apple
+Silicon's unified memory and Metal kernels, using 4-bit MLX checkpoints from
+[mlx-community](https://huggingface.co/mlx-community), Unsloth, or LM Studio. Model architecture
+support tracks `mlx-lm` (currently pinned at MLX `0.32.2` / `mlx-lm 0.31.3` to match the benchmarks
+below; Qwen4 uses the preview `mlx-lm` workaround until `mlx-lm 0.33` ships on PyPI).
+
+Status: 0.1, in development. Apple silicon only. Tested on an M4 Max with 36 GB; 16 GB is the
+intended minimum and hasn't been tested yet.
 
 ## Background
 
@@ -141,98 +149,72 @@ during reply token generation when a router-picked expert isn't in the RAM pool:
 
 ## Install & quick start
 
-**Requirements:** Apple silicon Mac (macOS), Python 3.12–3.14, [uv](https://docs.astral.sh/uv/),
-and an NVMe SSD (internal or fast external USB-C; slow drives bottleneck decode).
+**Requirements:** Apple silicon Mac (macOS), Python 3.12–3.14, and an NVMe SSD (internal or fast
+external USB-C; slow drives bottleneck decode).
 
 ```bash
-git clone https://github.com/jhdcho/nvspool && cd nvspool
-uv sync --extra serve
-uv run nvspool pull qwen36-35b
-uv run nvspool app qwen36-35b
+uv tool install "nvspool[serve]"     # or: pip install "nvspool[serve]"
+nvspool pull qwen36-35b
+nvspool app qwen36-35b
 ```
 
-`--extra serve` installs FastAPI and uvicorn, which `serve` and `app` need. `run` works without
-them.
+`[serve]` installs FastAPI and uvicorn, which `serve` and `app` need. For terminal-only `nvspool run`,
+`pip install nvspool` is enough.
 
-### Try Qwen4-35B-A3B (preview)
-
-Qwen4-35B-A3B needs a newer `mlx-lm` build than the pinned PyPI release (`ml-explore/mlx-lm#2140` /
-`mlx-lm >= 0.33`). Until `mlx-lm` ships on PyPI, install it into the repo's venv and pass
-`--no-sync` to `uv run` (otherwise `uv run` reverts `mlx-lm` back to `uv.lock`):
-
-```bash
-# 1. Install NVSpool (skip --extra serve if you only want terminal `nvspool run`)
-git clone https://github.com/jhdcho/nvspool && cd nvspool
-uv sync --extra serve
-
-# 2. Install MLX + mlx-lm with Qwen4 MoE support (once mlx-lm >= 0.33 is on PyPI, just upgrade it)
-uv pip install "mlx>=0.32.4" \
-  "git+https://github.com/jundot/mlx-lm.git@7b35ab57159442082a64f0a8282ea61b4940cd17"
-
-# 3. Download a compatible 4-bit MLX checkpoint (~31.3 GB; skip if you already have one)
-#    Also works with mlx-community/Qwen4-35B-A3B-4bit or unsloth/Qwen4-35B-A3B-MLX-4bit.
-#    (GGUF and mlx-vlm oQ4e-mtp shard builds are not supported.)
-uv run --no-sync hf download mlx-community/Qwen4-35B-A3B-4bit-text \
-  --local-dir ~/models/Qwen4-35B-A3B-4bit
-
-# 4. Run in terminal (`nvspool run`) or browser UI (`nvspool app`) — pick ONE storage mode:
-# Option A: Shared copy (recommended first try — ~1.5 GB extra disk, 1 s setup, keeps your folder)
-uv run --no-sync nvspool run qwen4-35b --storage shared --from ~/models/Qwen4-35B-A3B-4bit
-
-# Option B: Fast copy (needs ~31 GB extra disk during setup, ~30 s; delete original folder after)
-uv run --no-sync nvspool run qwen4-35b --from ~/models/Qwen4-35B-A3B-4bit
-```
-
-- Swap `nvspool run` for `nvspool app` to open the browser UI at `http://127.0.0.1:11500/`, or
-  `nvspool serve` for OpenCode / OpenAI clients.
-- To store NVSpool's copy on an external SSD, add `--store-dir /Volumes/YourSSD/nvspool-models/qwen4-35b`
-  (or set `NVSPOOL_HOME=/Volumes/YourSSD/nvspool`).
-- After the first setup, later runs don't need `--from`:
-  `uv run --no-sync nvspool run qwen4-35b --storage shared` (or without `--storage shared` for fast).
+*(Developing from source: `git clone https://github.com/jhdcho/nvspool && cd nvspool && uv sync --extra serve`,
+then prefix commands with `uv run`.)*
 
 ## Get a model
 
-### Download
+### Quick setup guide — pick your path
 
-```bash
-uv run nvspool pull qwen36-35b
-```
+Paths 1 and 2 are recommended for most users:
 
-`pull` first looks for a copy you already have, in LM Studio's model folders or the Hugging Face
-cache. To be reused, that copy must have the same model type and checkpoint name as the profile,
-4-bit quantization, and every shard present. Otherwise `pull` downloads from Hugging Face; it checks
-free disk space first, and an interrupted download resumes. It then builds the fast copy under
-`~/.nvspool/models/` (set `NVSPOOL_HOME` to move it), checks 40 random expert records against the
-source, and deletes the download.
+- **Path 1 *(Recommended — you already downloaded an MLX model, e.g. in LM Studio or Hugging Face)* → Shared copy**
+  - **What "shared copy" means:** NVSpool shares your existing MLX folder with LM Studio / `mlx-lm` instead of duplicating the 20–30 GB model. It only writes a small **~1.3–1.5 GB** core + index (~1 s setup) and streams the rest straight from your existing files.
+  - **Tradeoff:** Identical output and tiny extra disk space, at ~10–15% slower decode on Qwen3.6 / novel Qwen4 tokens (about the same on Gemma 4). Keep your original folder in place.
+  ```bash
+  nvspool app qwen36-35b --storage shared --from ~/path/to/Qwen3.6-35B-A3B-4bit
+  ```
+
+- **Path 2 *(Recommended — you haven't downloaded the model yet)* → Download & pack fast copy**
+  - **What it does:** Downloads the 4-bit MLX checkpoint, repacks it into NVSpool's own single-read format (`experts.bin`, plus `ple.bin` on Qwen4), verifies 40 random records, and deletes the original download.
+  - **Tradeoffs:** **Full speed** and ~1× final disk size (~15–31 GB). **Caveats:** requires **~2× the model's size in peak free SSD space during setup** (while both the download and packed copy exist), and **other MLX apps (LM Studio, plain `mlx-lm`) cannot open NVSpool's packed format** (add `--keep-download` or `--storage shared` if you want to share with other apps).
+  ```bash
+  nvspool pull qwen36-35b
+  nvspool app qwen36-35b
+  ```
+
+- **Path 3 *(You already downloaded an MLX model and want maximum speed)* → Pack your own fast copy**
+  - **What it does:** Converts your existing MLX folder into NVSpool's fast format (~30 s).
+  - **Tradeoffs:** Uses ~1× extra SSD space (~18–31 GB) while both copies exist; once verified, you can delete the original download if you don't need it for other apps (or pass `--store-dir <dir>` to place the fast copy on another drive).
+  ```bash
+  nvspool app qwen36-35b --from ~/path/to/Qwen3.6-35B-A3B-4bit
+  ```
+
+After the first run on any path, later runs don't need `--from` (`nvspool app qwen36-35b`, or add `--storage shared` for Path 1).
+
+### `nvspool pull` details & flags
+
+`nvspool pull <model>` first looks for a matching 4-bit copy you already have in LM Studio's model
+folders or the Hugging Face cache; otherwise it downloads from Hugging Face with resume and free-space
+checks, writes into `~/.nvspool/models/` (set `NVSPOOL_HOME` to move it), verifies, and cleans up the
+download.
 
 | Flag | Effect |
 |---|---|
-| `--storage shared` | Keep the checkpoint and set up a shared copy (about 1.3 GB) instead of a fast copy |
+| `--storage shared` | Keep the standard MLX checkpoint and set up a ~1.3–1.5 GB shared copy instead of packing |
 | `--keep-download` | With the fast copy, keep the downloaded checkpoint |
 | `--download-only` | Download only; set up no copy |
 | `--force-download` | Ignore local copies |
 | `--find` | List the local copies it would reuse, then exit |
 | `--repo`, `--revision`, `--download-dir`, `--store-dir` | Override where it downloads from or writes to |
 
-### Use a checkpoint you already have
+### Supported local checkpoint formats (`--from`)
 
-Download any `mlx-lm`-formatted checkpoint (from `mlx-community`, `unsloth`, LM Studio's MLX
-downloads, or your own `mlx_lm.convert` run) and pass `--from <dir>` once to `run`, `app` or
-`serve`. NVSpool packs or indexes it automatically and verifies the copy; later runs find it without
-`--from`.
-
-```bash
-# Fast copy (packs experts.bin — plus ple.bin on Qwen4 — then you can delete the original download)
-uv run nvspool app qwen36-35b --from ~/path/to/Qwen3.6-35B-A3B-4bit
-uv run --no-sync nvspool app qwen4-35b --from ~/path/to/Qwen4-35B-A3B-4bit   # after Qwen4 mlx-lm step above
-
-# Shared copy (~1.3–1.5 GB extra disk; streams experts and Qwen4 PLE straight from your download)
-uv run nvspool app qwen36-35b --storage shared --from ~/path/to/Qwen3.6-35B-A3B-4bit
-uv run --no-sync nvspool app qwen4-35b --storage shared --from ~/path/to/Qwen4-35B-A3B-4bit
-```
-
-Any `run`, `app` or `serve` command accepts `--from` (plus `--store-dir <dir>` to place the NVSpool
-copy on another drive). The checkpoint must be in `mlx-lm` format (`mlx_lm.convert` layout):
+Any `run`, `app` or `serve` command accepts `--from <dir>` (from `mlx-community`, `unsloth`, LM
+Studio's MLX downloads, or your own `mlx_lm.convert` run) plus `--store-dir <dir>`. The checkpoint
+must be in `mlx-lm` format:
 
 - `config.json` plus sharded `*.safetensors` with `model.safetensors.index.json`.
 - Routed experts stacked into one `[experts, …]` tensor per projection (`switch_mlp` layout). For
@@ -252,10 +234,10 @@ one.
 
 | | Fast copy (default) | Shared copy (`--storage shared`) |
 |---|---|---|
-| What it writes | `experts.bin` (one page-aligned record per expert; plus `ple.bin` on Qwen4) and `core.safetensors` | Only `core.safetensors` and an index; experts (and Qwen4 PLE) stream from your checkpoint |
-| Extra disk | About the model's text size (~18–31 GB) | ~1.3–1.5 GB |
-| Speed | Full (Qwen4 cold PLE ~2.8 ms/tok) | Gemma 4 about the same; Qwen3.6 0.85× short / 0.92× at 20k; Qwen4 cold PLE ~8–11 ms/tok, ~0.1 ms/tok warm |
-| Your checkpoint | Can be deleted afterwards | Must stay where it is, unchanged (checked on each open) |
+| What it writes | `experts.bin` (one page-aligned record per expert; plus `ple.bin` on Qwen4) and `core.safetensors` | Only `core.safetensors` and an index; streams weights straight from your MLX folder |
+| Extra disk | ~1× model size (~18–31 GB); ~2× peak during `pull` | ~1.3–1.5 GB (no duplicate weights) |
+| Speed | Full speed | Gemma 4 about the same; Qwen3.6 ~15% slower short / ~8% at 20k; Qwen4 ~10–15% slower on first-seen tokens, nearly identical once warmed up |
+| Other MLX apps (LM Studio, …) | Cannot open NVSpool's packed format (original download can be deleted) | Unchanged; both share the same checkpoint files (must stay in place) |
 
 `--side` (shared only) also copies the scales and biases, about 6% of the expert bytes, so each
 expert takes 4 reads instead of 9. `--store-dir` picks where the copy goes. NVSpool never
@@ -263,22 +245,67 @@ overwrites a directory that holds something else. [docs/STORAGE.md](https://gith
 lower-level `pack`, `index`, `verify` and `inspect` commands. `nvspool inspect <checkpoint>` reads
 only the headers and reports whether a model suits this approach.
 
-## Run
+## Try Qwen4-35B-A3B (preview)
 
-### Terminal chat
+Qwen4-35B-A3B needs a newer `mlx-lm` build than the pinned PyPI release (`ml-explore/mlx-lm#2140` /
+`mlx-lm >= 0.33`). Until `mlx-lm` ships on PyPI, install `nvspool` into a small isolated venv with
+the Qwen4 `mlx-lm` build (no `git clone` needed; requires [uv](https://docs.astral.sh/uv/)):
 
 ```bash
-uv run nvspool run qwen36-35b
+# 1. Isolated venv with Qwen4-capable mlx-lm + nvspool from PyPI
+uv venv ~/.nvspool-qwen4 --python 3.13
+uv pip install --python ~/.nvspool-qwen4/bin/python \
+  "mlx>=0.32.4" \
+  "git+https://github.com/jundot/mlx-lm.git@7b35ab57159442082a64f0a8282ea61b4940cd17" \
+  fastapi uvicorn
+uv pip install --python ~/.nvspool-qwen4/bin/python --no-deps nvspool
+
+# 2. Download a compatible 4-bit MLX checkpoint (~31.3 GB; skip if you already have one)
+#    Also works with mlx-community/Qwen4-35B-A3B-4bit or unsloth/Qwen4-35B-A3B-MLX-4bit.
+#    (GGUF and mlx-vlm oQ4e-mtp shard builds are not supported.)
+~/.nvspool-qwen4/bin/hf download mlx-community/Qwen4-35B-A3B-4bit-text \
+  --local-dir ~/models/Qwen4-35B-A3B-4bit
+
+# 3. Run in terminal (`run`) or browser UI (`app`) — pick ONE storage mode:
+# Option A: Shared copy (recommended first try — ~1.5 GB extra disk, 1 s setup, keeps your folder)
+~/.nvspool-qwen4/bin/nvspool run qwen4-35b --storage shared --from ~/models/Qwen4-35B-A3B-4bit
+
+# Option B: Fast copy (needs ~31 GB extra disk during setup, ~30 s; delete original folder after)
+~/.nvspool-qwen4/bin/nvspool run qwen4-35b --from ~/models/Qwen4-35B-A3B-4bit
+```
+
+- Swap `run` for `app` to open the browser UI at `http://127.0.0.1:11500/`, or `serve` for
+  OpenCode / OpenAI clients.
+- To store NVSpool's copy on an external SSD, add `--store-dir /Volumes/YourSSD/nvspool-models/qwen4-35b`
+  (or set `NVSPOOL_HOME=/Volumes/YourSSD/nvspool`).
+- After the first setup, later runs don't need `--from`:
+  `~/.nvspool-qwen4/bin/nvspool run qwen4-35b --storage shared` (or omit `--storage shared` for fast).
+
+## Run
+
+Pass any supported profile name — `qwen36-35b`, `qwen4-35b`, `gemma4-26b`, or `glm47-flash` — with
+an optional `:strategy` tag (`:top4`, `:top6`, `:top2`, `:exact`, `:fill71`). Run `nvspool models`
+at any time to list every profile, its RAM tiers, valid strategies, and ready copies on disk.
+
+### Terminal chat (`nvspool run`)
+
+```bash
+nvspool run qwen36-35b                       # default: top4, 10 GB tier
+nvspool run qwen36-35b:exact --ram-gb 15     # zero skipped picks, larger 15 GB pool
+nvspool run gemma4-26b --ram-gb 6            # 6 GB tier (good fit for 16 GB Macs)
+nvspool run glm47-flash:top2 --storage shared
 ```
 
 In-chat commands: `/set strategy <name>`, `/set context <N>`, `/stats`, `/clear`, `/bye`.
 `--max-tokens` and `--temp` (default 0) are also available.
 
-### Browser app
+### Browser app (`nvspool app`)
 
 ```bash
-uv run nvspool app               # opens the browser with no model loaded; pick one there
-uv run nvspool app qwen36-35b    # loads qwen36-35b first
+nvspool app                                                  # open with nothing loaded; pick in the UI
+nvspool app qwen36-35b                                       # preload qwen36-35b:top4
+nvspool app gemma4-26b --ram-gb 6                            # preload Gemma 4 at the 6 GB tier
+nvspool app --models-dir /Volumes/External/nvspool-models    # expose models stored on another drive
 ```
 
 This starts the server and opens `http://127.0.0.1:11500/`. The page has:
@@ -300,8 +327,8 @@ This starts the server and opens `http://127.0.0.1:11500/`. The page has:
 ### Server
 
 ```bash
-uv run nvspool serve qwen36-35b
-uv run nvspool serve --lazy --models-dir /Volumes/External/nvspool-models
+nvspool serve qwen36-35b
+nvspool serve --lazy --models-dir /Volumes/External/nvspool-models
 ```
 
 The server listens on `127.0.0.1:11500` by default; set `--host` and `--port` to change it. It
@@ -335,19 +362,24 @@ With no model argument, or with `--lazy`, the server starts with nothing loaded 
 loads a model on the first `/v1/models/load` or chat request that names one. `--models-dir DIR`
 (repeatable) adds a directory to search for ready copies, named `<profile>` (fast) or
 `<profile>-shared`. To see what a running server holds and what its last request did, run
-`uv run nvspool ps`.
+`nvspool ps`.
 
 ### Flags for `run`, `app` and `serve`
 
-| Flag | Effect |
-|---|---|
-| `<profile>:<strategy>` | Choose the strategy (see [Models & strategies](#models--strategies)) |
-| `--ram-gb N` | Memory tier; it must be one the model has |
-| `--cap N` | Experts per layer in the pool, overriding the tier |
-| `--context N` | Prompt plus reply limit in tokens (default: 65536; KV cache grows dynamically with prompt length, so larger active contexts use more RAM) |
-| `--storage fast\|shared`, `--from`, `--store-dir`, `--side` | See [Get a model](#get-a-model) |
+| Flag | Commands | Effect |
+|---|---|---|
+| `<profile>[:<strategy>]` | `run`, `app`, `serve` | Model profile (`qwen36-35b`, `qwen4-35b`, `gemma4-26b`, `glm47-flash`) + optional strategy tag (`:top4`, `:top6`, `:top2`, `:exact`) |
+| `--ram-gb N` | `run`, `app`, `serve` | Memory tier from the model's tiers table (`15`, `10`, `8`, `6` — see `nvspool models`) |
+| `--cap N` | `run`, `app`, `serve` | Experts per layer kept in RAM, overriding `--ram-gb` |
+| `--context N` | `run`, `app`, `serve` | Prompt plus reply limit in tokens (default: `65536`; KV cache grows dynamically with prompt length) |
+| `--storage fast\|shared`, `--from`, `--store-dir`, `--side` | `run`, `app`, `serve` | Storage mode & local checkpoint import (see [Get a model](#get-a-model)) |
+| `--models-dir DIR` | `app`, `serve` | Directory of ready fast/shared stores to expose in the switcher & `/v1/models` (repeatable) |
+| `--lazy` | `app`, `serve` | Start at ~0 GB MLX RAM without preloading; load on first selection or API request |
+| `--host`, `--port` | `app`, `serve` | Server bind address and port (default: `127.0.0.1:11500`) |
+| `--max-tokens N`, `--temp T` | `run` | Reply token cap and sampling temperature (default: `0.0` greedy) |
 
-`uv run nvspool --help` lists every command.
+`nvspool --help` and `nvspool <cmd> --help` print every option and model profile; `nvspool models`
+lists all profiles and ready local copies.
 
 ## How it works
 
@@ -367,8 +399,8 @@ token (SSD endurance / TBW is a write-wear limit, and `--storage shared` avoids 
 pack write).
 
 **The pool.** Each MoE layer holds at most `cap` experts in RAM, evicting the least recently used.
-The tier sets the cap: Qwen3.6 71 at 10 GB and 136 at 15 GB (of 256 experts); Gemma 4 50, 35 and 20
-at 10, 8 and 6 GB; GLM-4.7-Flash 20 at 10 GB.
+The tier sets the cap: Qwen3.6 and Qwen4 71 at 10 GB and 136 at 15 GB (of 256 experts); Gemma 4 50,
+35 and 20 at 10, 8 and 6 GB; GLM-4.7-Flash 20 at 10 GB.
 
 **Prompt processing (layer-major prefill).** The whole prompt goes through layer 0, then layer 1,
 and so on, so each expert is read about once per prompt rather than once per chunk. Within a layer,
@@ -377,7 +409,8 @@ thread reads the next group while the GPU computes the current one. The last gro
 experts the prompt's final tokens wanted most, and they become the pool, so the reply starts warm.
 
 **Reply tokens (decode prefetch).** While layer *l* computes, NVSpool runs layer *l+1*'s router on
-layer *l*'s input and reads its predicted top *k* early: k = 4 on Qwen3.6, 2 on GLM, off on Gemma.
+layer *l*'s input and reads its predicted top *k* early: k = 4 on Qwen3.6 and Qwen4, 2 on GLM, off
+on Gemma.
 
 **Long contexts.** At head dims 256 and 512, MLX's fused attention builds the full score matrix,
 which grows with chunk × context. With `attn_budget_mb` (256 MB by default) NVSpool splits prefill

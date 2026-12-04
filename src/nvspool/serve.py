@@ -733,22 +733,30 @@ def ps(port=11500, host="127.0.0.1"):
 
 
 def main(argv, open_browser=False):
-    ap = argparse.ArgumentParser(prog="nvspool app" if open_browser else "nvspool serve")
+    from nvspool import storage
+    from nvspool.chat import open_engine
+    from nvspool.profile import format_models_help, resolve, split_name, validate_context
+
+    ap = argparse.ArgumentParser(
+        prog="nvspool app" if open_browser else "nvspool serve",
+        description=("Start the local NVSpool server and open the browser chat UI."
+                     if open_browser else
+                     "Start the local OpenAI-compatible server (also serves the web UI at /)."),
+        epilog=format_models_help(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     ap.add_argument("model", nargs="?", default=None,
-                    help="model to preload at startup (omit to start in wrapper mode and pick in the browser)")
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=11500)
-    ap.add_argument("--cap", type=int)
-    ap.add_argument("--ram-gb", type=int, help="memory tier from the profile's tiers table (e.g. 10, 8, 6)")
-    ap.add_argument("--context", type=int, help="context limit in tokens, prompt plus reply (default: the profile's)")
-    ap.add_argument("--path")
+                    help="profile[:strategy] to preload at startup (omit to pick in the browser / API)")
+    ap.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=11500, help="bind port (default: 11500)")
+    ap.add_argument("--cap", type=int, help="experts per layer kept in RAM, overriding --ram-gb")
+    ap.add_argument("--ram-gb", type=int, help="memory tier from the profile's tiers table (e.g. 15, 10, 8, 6)")
+    ap.add_argument("--context", type=int, help="context limit in tokens, prompt plus reply (default: 65536)")
+    ap.add_argument("--path", help="expert execution path (A, B, or C; default: C)")
     ap.add_argument("--models-dir", action="append", default=[], metavar="DIR",
                     help="directory containing ready fast/shared model stores to expose for switching (repeatable)")
     ap.add_argument("--lazy", action="store_true",
                     help="start immediately without preloading a model; load on selection in the browser or API")
-    from nvspool import storage
-    from nvspool.chat import open_engine
-    from nvspool.profile import resolve, split_name, validate_context
     storage.add_args(ap)
     a = ap.parse_args(argv)
     if a.context is not None:

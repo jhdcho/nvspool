@@ -578,14 +578,21 @@ def open_engine(model, cap=None, path=None, strategy=None, ram_gb=None, store=No
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(prog="nvspool run")
-    ap.add_argument("model", nargs="?", default="qwen36-35b")
-    ap.add_argument("--cap", type=int)
-    ap.add_argument("--ram-gb", type=int, help="memory tier from the profile's tiers table (e.g. 10, 8, 6)")
-    ap.add_argument("--context", type=int, help="context limit in tokens, prompt plus reply (default: the profile's)")
-    ap.add_argument("--path")
-    ap.add_argument("--max-tokens", type=int)
-    ap.add_argument("--temp", type=float, default=0.0)
+    from nvspool.profile import format_models_help
+    ap = argparse.ArgumentParser(
+        prog="nvspool run",
+        description="Interactive terminal chat with a local MoE model.",
+        epilog=format_models_help(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("model", nargs="?", default="qwen36-35b",
+                    help="model profile with optional :strategy tag (default: qwen36-35b)")
+    ap.add_argument("--cap", type=int, help="experts per layer kept in RAM, overriding --ram-gb")
+    ap.add_argument("--ram-gb", type=int, help="memory tier from the profile's tiers table (e.g. 15, 10, 8, 6)")
+    ap.add_argument("--context", type=int, help="context limit in tokens, prompt plus reply (default: 65536)")
+    ap.add_argument("--path", help="expert execution path (A, B, or C; default: C)")
+    ap.add_argument("--max-tokens", type=int, help="max reply tokens per turn (default: remaining context)")
+    ap.add_argument("--temp", type=float, default=0.0, help="sampling temperature (default: 0.0 greedy)")
     from nvspool import storage
     storage.add_args(ap)
     a = ap.parse_args(argv)
