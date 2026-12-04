@@ -141,61 +141,63 @@ during reply token generation when a router-picked expert isn't in the RAM pool:
 
 ## Install & quick start
 
-**Requirements:** Apple silicon Mac (macOS), Python 3.12–3.14, [uv](https://docs.astral.sh/uv/),
-and an NVMe SSD (internal or fast external USB-C; slow drives bottleneck decode).
+**Requirements:** Apple silicon Mac (macOS), Python 3.12–3.14, and an NVMe SSD (internal or fast
+external USB-C; slow drives bottleneck decode).
 
 ```bash
-git clone https://github.com/jhdcho/nvspool && cd nvspool
-uv sync --extra serve
-uv run nvspool pull qwen36-35b
-uv run nvspool app qwen36-35b
+uv tool install "nvspool[serve]"     # or: pip install "nvspool[serve]"
+nvspool pull qwen36-35b
+nvspool app qwen36-35b
 ```
 
-`--extra serve` installs FastAPI and uvicorn, which `serve` and `app` need. `run` works without
-them.
+`[serve]` installs FastAPI and uvicorn, which `serve` and `app` need. For terminal-only `nvspool run`,
+`pip install nvspool` is enough.
+
+*(Developing from source: `git clone https://github.com/jhdcho/nvspool && cd nvspool && uv sync --extra serve`,
+then prefix commands with `uv run`.)*
 
 ### Try Qwen4-35B-A3B (preview)
 
 Qwen4-35B-A3B needs a newer `mlx-lm` build than the pinned PyPI release (`ml-explore/mlx-lm#2140` /
-`mlx-lm >= 0.33`). Until `mlx-lm` ships on PyPI, install it into the repo's venv and pass
-`--no-sync` to `uv run` (otherwise `uv run` reverts `mlx-lm` back to `uv.lock`):
+`mlx-lm >= 0.33`). Until `mlx-lm` ships on PyPI, install `nvspool` into a small isolated venv with
+the Qwen4 `mlx-lm` build (no `git clone` needed; requires [uv](https://docs.astral.sh/uv/)):
 
 ```bash
-# 1. Install NVSpool (skip --extra serve if you only want terminal `nvspool run`)
-git clone https://github.com/jhdcho/nvspool && cd nvspool
-uv sync --extra serve
+# 1. Isolated venv with Qwen4-capable mlx-lm + nvspool from PyPI
+uv venv ~/.nvspool-qwen4 --python 3.13
+uv pip install --python ~/.nvspool-qwen4/bin/python \
+  "mlx>=0.32.4" \
+  "git+https://github.com/jundot/mlx-lm.git@7b35ab57159442082a64f0a8282ea61b4940cd17" \
+  fastapi uvicorn
+uv pip install --python ~/.nvspool-qwen4/bin/python --no-deps nvspool
 
-# 2. Install MLX + mlx-lm with Qwen4 MoE support (once mlx-lm >= 0.33 is on PyPI, just upgrade it)
-uv pip install "mlx>=0.32.4" \
-  "git+https://github.com/jundot/mlx-lm.git@7b35ab57159442082a64f0a8282ea61b4940cd17"
-
-# 3. Download a compatible 4-bit MLX checkpoint (~31.3 GB; skip if you already have one)
+# 2. Download a compatible 4-bit MLX checkpoint (~31.3 GB; skip if you already have one)
 #    Also works with mlx-community/Qwen4-35B-A3B-4bit or unsloth/Qwen4-35B-A3B-MLX-4bit.
 #    (GGUF and mlx-vlm oQ4e-mtp shard builds are not supported.)
-uv run --no-sync hf download mlx-community/Qwen4-35B-A3B-4bit-text \
+~/.nvspool-qwen4/bin/hf download mlx-community/Qwen4-35B-A3B-4bit-text \
   --local-dir ~/models/Qwen4-35B-A3B-4bit
 
-# 4. Run in terminal (`nvspool run`) or browser UI (`nvspool app`) — pick ONE storage mode:
+# 3. Run in terminal (`run`) or browser UI (`app`) — pick ONE storage mode:
 # Option A: Shared copy (recommended first try — ~1.5 GB extra disk, 1 s setup, keeps your folder)
-uv run --no-sync nvspool run qwen4-35b --storage shared --from ~/models/Qwen4-35B-A3B-4bit
+~/.nvspool-qwen4/bin/nvspool run qwen4-35b --storage shared --from ~/models/Qwen4-35B-A3B-4bit
 
 # Option B: Fast copy (needs ~31 GB extra disk during setup, ~30 s; delete original folder after)
-uv run --no-sync nvspool run qwen4-35b --from ~/models/Qwen4-35B-A3B-4bit
+~/.nvspool-qwen4/bin/nvspool run qwen4-35b --from ~/models/Qwen4-35B-A3B-4bit
 ```
 
-- Swap `nvspool run` for `nvspool app` to open the browser UI at `http://127.0.0.1:11500/`, or
-  `nvspool serve` for OpenCode / OpenAI clients.
+- Swap `run` for `app` to open the browser UI at `http://127.0.0.1:11500/`, or `serve` for
+  OpenCode / OpenAI clients.
 - To store NVSpool's copy on an external SSD, add `--store-dir /Volumes/YourSSD/nvspool-models/qwen4-35b`
   (or set `NVSPOOL_HOME=/Volumes/YourSSD/nvspool`).
 - After the first setup, later runs don't need `--from`:
-  `uv run --no-sync nvspool run qwen4-35b --storage shared` (or without `--storage shared` for fast).
+  `~/.nvspool-qwen4/bin/nvspool run qwen4-35b --storage shared` (or omit `--storage shared` for fast).
 
 ## Get a model
 
 ### Download
 
 ```bash
-uv run nvspool pull qwen36-35b
+nvspool pull qwen36-35b
 ```
 
 `pull` first looks for a copy you already have, in LM Studio's model folders or the Hugging Face
@@ -223,12 +225,10 @@ downloads, or your own `mlx_lm.convert` run) and pass `--from <dir>` once to `ru
 
 ```bash
 # Fast copy (packs experts.bin — plus ple.bin on Qwen4 — then you can delete the original download)
-uv run nvspool app qwen36-35b --from ~/path/to/Qwen3.6-35B-A3B-4bit
-uv run --no-sync nvspool app qwen4-35b --from ~/path/to/Qwen4-35B-A3B-4bit   # after Qwen4 mlx-lm step above
+nvspool app qwen36-35b --from ~/path/to/Qwen3.6-35B-A3B-4bit
 
 # Shared copy (~1.3–1.5 GB extra disk; streams experts and Qwen4 PLE straight from your download)
-uv run nvspool app qwen36-35b --storage shared --from ~/path/to/Qwen3.6-35B-A3B-4bit
-uv run --no-sync nvspool app qwen4-35b --storage shared --from ~/path/to/Qwen4-35B-A3B-4bit
+nvspool app qwen36-35b --storage shared --from ~/path/to/Qwen3.6-35B-A3B-4bit
 ```
 
 Any `run`, `app` or `serve` command accepts `--from` (plus `--store-dir <dir>` to place the NVSpool
@@ -268,7 +268,7 @@ only the headers and reports whether a model suits this approach.
 ### Terminal chat
 
 ```bash
-uv run nvspool run qwen36-35b
+nvspool run qwen36-35b
 ```
 
 In-chat commands: `/set strategy <name>`, `/set context <N>`, `/stats`, `/clear`, `/bye`.
@@ -277,8 +277,8 @@ In-chat commands: `/set strategy <name>`, `/set context <N>`, `/stats`, `/clear`
 ### Browser app
 
 ```bash
-uv run nvspool app               # opens the browser with no model loaded; pick one there
-uv run nvspool app qwen36-35b    # loads qwen36-35b first
+nvspool app               # opens the browser with no model loaded; pick one there
+nvspool app qwen36-35b    # loads qwen36-35b first
 ```
 
 This starts the server and opens `http://127.0.0.1:11500/`. The page has:
@@ -300,8 +300,8 @@ This starts the server and opens `http://127.0.0.1:11500/`. The page has:
 ### Server
 
 ```bash
-uv run nvspool serve qwen36-35b
-uv run nvspool serve --lazy --models-dir /Volumes/External/nvspool-models
+nvspool serve qwen36-35b
+nvspool serve --lazy --models-dir /Volumes/External/nvspool-models
 ```
 
 The server listens on `127.0.0.1:11500` by default; set `--host` and `--port` to change it. It
@@ -335,7 +335,7 @@ With no model argument, or with `--lazy`, the server starts with nothing loaded 
 loads a model on the first `/v1/models/load` or chat request that names one. `--models-dir DIR`
 (repeatable) adds a directory to search for ready copies, named `<profile>` (fast) or
 `<profile>-shared`. To see what a running server holds and what its last request did, run
-`uv run nvspool ps`.
+`nvspool ps`.
 
 ### Flags for `run`, `app` and `serve`
 
@@ -347,7 +347,7 @@ loads a model on the first `/v1/models/load` or chat request that names one. `--
 | `--context N` | Prompt plus reply limit in tokens (default: 65536; KV cache grows dynamically with prompt length, so larger active contexts use more RAM) |
 | `--storage fast\|shared`, `--from`, `--store-dir`, `--side` | See [Get a model](#get-a-model) |
 
-`uv run nvspool --help` lists every command.
+`nvspool --help` lists every command.
 
 ## How it works
 
