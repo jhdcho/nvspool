@@ -4,7 +4,7 @@
 
 [project]
 name = "nvspool"
-version = "0.1.0"
+version = "0.1.1"
 description = "NVMe-spooled MoE inference for Apple Silicon — run 26B–56B language models in 6–10 GB RAM."
 readme = "README.md"
 authors = [{ name = "Jason Cho" }]
