@@ -275,20 +275,29 @@ uv pip install --python ~/.nvspool-qwen4/bin/python --no-deps nvspool
 
 ## Run
 
-### Terminal chat
+Pass any supported profile name — `qwen36-35b`, `qwen4-35b`, `gemma4-26b`, or `glm47-flash` — with
+an optional `:strategy` tag (`:top4`, `:top6`, `:top2`, `:exact`, `:fill71`). Run `nvspool models`
+at any time to list every profile, its RAM tiers, valid strategies, and ready copies on disk.
+
+### Terminal chat (`nvspool run`)
 
 ```bash
-nvspool run qwen36-35b
+nvspool run qwen36-35b                       # default: top4, 10 GB tier
+nvspool run qwen36-35b:exact --ram-gb 15     # zero skipped picks, larger 15 GB pool
+nvspool run gemma4-26b --ram-gb 6            # 6 GB tier (good fit for 16 GB Macs)
+nvspool run glm47-flash:top2 --storage shared
 ```
 
 In-chat commands: `/set strategy <name>`, `/set context <N>`, `/stats`, `/clear`, `/bye`.
 `--max-tokens` and `--temp` (default 0) are also available.
 
-### Browser app
+### Browser app (`nvspool app`)
 
 ```bash
-nvspool app               # opens the browser with no model loaded; pick one there
-nvspool app qwen36-35b    # loads qwen36-35b first
+nvspool app                                                  # open with nothing loaded; pick in the UI
+nvspool app qwen36-35b                                       # preload qwen36-35b:top4
+nvspool app gemma4-26b --ram-gb 6                            # preload Gemma 4 at the 6 GB tier
+nvspool app --models-dir /Volumes/External/nvspool-models    # expose models stored on another drive
 ```
 
 This starts the server and opens `http://127.0.0.1:11500/`. The page has:
@@ -349,15 +358,20 @@ loads a model on the first `/v1/models/load` or chat request that names one. `--
 
 ### Flags for `run`, `app` and `serve`
 
-| Flag | Effect |
-|---|---|
-| `<profile>:<strategy>` | Choose the strategy (see [Models & strategies](#models--strategies)) |
-| `--ram-gb N` | Memory tier; it must be one the model has |
-| `--cap N` | Experts per layer in the pool, overriding the tier |
-| `--context N` | Prompt plus reply limit in tokens (default: 65536; KV cache grows dynamically with prompt length, so larger active contexts use more RAM) |
-| `--storage fast\|shared`, `--from`, `--store-dir`, `--side` | See [Get a model](#get-a-model) |
+| Flag | Commands | Effect |
+|---|---|---|
+| `<profile>[:<strategy>]` | `run`, `app`, `serve` | Model profile (`qwen36-35b`, `qwen4-35b`, `gemma4-26b`, `glm47-flash`) + optional strategy tag (`:top4`, `:top6`, `:top2`, `:exact`) |
+| `--ram-gb N` | `run`, `app`, `serve` | Memory tier from the model's tiers table (`15`, `10`, `8`, `6` — see `nvspool models`) |
+| `--cap N` | `run`, `app`, `serve` | Experts per layer kept in RAM, overriding `--ram-gb` |
+| `--context N` | `run`, `app`, `serve` | Prompt plus reply limit in tokens (default: `65536`; KV cache grows dynamically with prompt length) |
+| `--storage fast\|shared`, `--from`, `--store-dir`, `--side` | `run`, `app`, `serve` | Storage mode & local checkpoint import (see [Get a model](#get-a-model)) |
+| `--models-dir DIR` | `app`, `serve` | Directory of ready fast/shared stores to expose in the switcher & `/v1/models` (repeatable) |
+| `--lazy` | `app`, `serve` | Start at ~0 GB MLX RAM without preloading; load on first selection or API request |
+| `--host`, `--port` | `app`, `serve` | Server bind address and port (default: `127.0.0.1:11500`) |
+| `--max-tokens N`, `--temp T` | `run` | Reply token cap and sampling temperature (default: `0.0` greedy) |
 
-`nvspool --help` lists every command.
+`nvspool --help` and `nvspool <cmd> --help` print every option and model profile; `nvspool models`
+lists all profiles and ready local copies.
 
 ## How it works
 
