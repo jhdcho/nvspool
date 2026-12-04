@@ -1,9 +1,10 @@
-# solera-llm
+# nvspool
 
-Solera runs mixture-of-experts (MoE) language models on Apple silicon Macs without holding the
-whole model in RAM. The weights every token uses stay in memory; routed experts stay on the SSD
-behind a fixed-size per-layer pool in RAM. Qwen3.6-35B-A3B (20.4 GB in RAM with stock mlx-lm)
-peaks at 7.6–8.0 GB on short prompts and 8.3 GB at 20k context.
+NVSpool is an NVMe-spooled mixture-of-experts (MoE) runtime for Apple silicon Macs — run 26B–56B
+language models in 6–10 GB RAM without holding the whole model in memory. The weights every token
+uses stay in RAM; routed experts (and Qwen4's n-gram lookup tables) stay on the SSD behind a
+fixed-size per-layer pool. Qwen4-35B-A3B (32.2 GB / 56B params) peaks at 7.7 GB on short prompts
+and 9.2 GB at 34.5k context; Qwen3.6-35B-A3B (20.4 GB) peaks at 7.6–8.0 GB and 8.3 GB at 20k.
 
 You can use it three ways: as an OpenAI-compatible server on `127.0.0.1:11500` (for OpenCode, Cline,
 Continue, Open WebUI or any OpenAI SDK), as an offline browser chat app served from the same port,
@@ -27,14 +28,34 @@ capped pool of hot experts in RAM — and streaming the rest from SSD with the O
 
 ## Benchmarks
 
-All numbers measured on an M4 Max (36 GB, internal SSD), 4-bit MLX checkpoints, thinking off,
-greedy decoding.
+All numbers measured on an M4 Max (36 GB), 4-bit MLX checkpoints, thinking off, greedy decoding
+(Qwen4 on external USB-C NVMe SSD; Qwen3.6, Gemma 4 and GLM-4.7-Flash on internal SSD).
 
-### Short-context accuracy & speed (Qwen3.6-35B-A3B, 10 GB tier)
+### Qwen4-35B-A3B (preview, 10 GB tier — cap 71)
+
+A 56B-parameter (32.2 GB on disk) checkpoint with 11.5 GB of n-gram lookup tables (PLE) plus
+18.1 GB of routed experts — too large to leave usable headroom in 36 GB RAM resident, and impossible
+on 16–24 GB Macs. NVSpool streams both experts and PLE (bit-exact) from SSD, keeping only 1.51 GiB
+of core weights always in RAM:
+
+| Context / strategy (`cap = 71`) | Prefill | Decode | Peak OS RAM |
+|---|---:|---:|---:|
+| Short prompt — `exact` (zero skipped picks) | — | 16.4 tok/s | **7.7 GB** |
+| Short prompt — `top6` | — | 19.5 tok/s | **7.7 GB** |
+| Short prompt — `top4` *(default)* | — | **23.5 tok/s** | **7.7 GB** |
+| Short prompt — `top2` | — | **29.4 tok/s** | **7.7 GB** |
+| 4.3k tokens (`top4`) | 506 tok/s (8.4 s) | 21.8 tok/s | **8.5 GB** |
+| 17.2k tokens (`top4`) | 701 tok/s (24.6 s) | 19.5 tok/s | **8.5 GB** |
+| 34.5k tokens (`top4`) | **765 tok/s (45.2 s)** | **19.2 tok/s** | **9.2 GB** |
+
+*Full 50-item quality benchmark scores for Qwen4-35B-A3B (HumanEval+, IFEval, MATH-500, MMLU-Pro)
+and 65k/131k scaling are coming soon.*
+
+### Qwen3.6-35B-A3B: short-context accuracy & speed (10 GB tier)
 
 50-item subsets (`top4` with decode prefetch `k=4`):
 
-| | Whole model in RAM (mlx-lm) | Solera, 10 GB tier (`top4`) |
+| | Whole model in RAM (mlx-lm) | NVSpool, 10 GB tier (`top4`) |
 |---|---:|---:|
 | Peak memory | 20.3–20.8 GB | 7.6–8.0 GB |
 | Decode | ~110 tok/s | 24–31 tok/s |
@@ -51,7 +72,7 @@ the whole model on any of the four benchmarks (MMLU-Pro: 84.0% vs 85.7%; HumanEv
 
 ### Context-length scaling (Qwen3.6-35B-A3B, 10 GB tier vs whole model)
 
-| Prompt length | Whole model prefill | Solera prefill | Whole model decode | Solera decode | Whole model peak RAM | Solera peak RAM |
+| Prompt length | Whole model prefill | NVSpool prefill | Whole model decode | NVSpool decode | Whole model peak RAM | NVSpool peak RAM |
 |---|---:|---:|---:|---:|---:|---:|
 | Short (~170–500 tok) | 550–994 tok/s (0.1–0.2 s) | 27–70 tok/s (2.1–3.4 s) | ~110 tok/s | 24–31 tok/s | 20.3–20.8 GB | **7.6–8.0 GB** |
 | Medium (20k tokens) | 618 tok/s (32.4 s) | **800 tok/s (25.0 s)** | 67.3 tok/s | 21.0 tok/s¹ | 30.2 GB | **8.3 GB** |
@@ -63,9 +84,9 @@ prompts because layer-major prefill spreads one fixed SSD pass over more tokens.
 ² Stock `mlx-lm` already reached 30.2 GB OS peak at 20k on the 36 GB Mac, leaving no headroom to
 run 65k/131k resident without heavy swap.
 
-### All three models at 20k context (Solera 10 GB tier vs whole model)
+### All three models at 20k context (NVSpool 10 GB tier vs whole model)
 
-| Model (20k prompt) | Whole model prefill | Solera prefill | Whole model decode | Solera decode | Whole model peak RAM | Solera peak RAM |
+| Model (20k prompt) | Whole model prefill | NVSpool prefill | Whole model decode | NVSpool decode | Whole model peak RAM | NVSpool peak RAM |
 |---|---:|---:|---:|---:|---:|---:|
 | Qwen3.6-35B-A3B (`top4`) | 618 tok/s (32.4 s) | **800 tok/s (25.0 s)** | 67.3 tok/s | 21.0 tok/s | 30.2 GB | **8.3 GB** |
 | Gemma 4 26B-A4B (`top4`) | 1,070 tok/s (19.0 s) | 717 tok/s (28.4 s) | 77.7 tok/s | 32.3 tok/s | 19.3 GB | **9.4 GB** |
@@ -78,7 +99,7 @@ decodes at 14–20 tok/s (`top2`) or 9–13 tok/s (`exact`, identical output to 
 Full tables (including fast-vs-shared storage speedups) are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 If you're dedicating the whole machine to inference and the model fits in RAM with room to spare,
-plain mlx-lm is about 4× faster. Solera is for when it doesn't fit — or when you need RAM left over
+plain mlx-lm is about 4× faster. NVSpool is for when it doesn't fit — or when you need RAM left over
 for containers, IDEs and the rest of your dev stack.
 
 ## Models & strategies
@@ -99,7 +120,7 @@ commands.
 
 The default tier is 10 GB and the default context limit is 65,536 (64K). All profiles are
 **text-only** (vision towers are skipped; image inputs return HTTP 400). Profiles live in
-[src/solera/profiles.toml](src/solera/profiles.toml). Each model keeps its own licence (Qwen3.6 /
+[src/nvspool/profiles.toml](src/nvspool/profiles.toml). Each model keeps its own licence (Qwen3.6 /
 Qwen4: Apache-2.0; GLM-4.7-Flash: MIT; Gemma 4: see its model card).
 
 ### What the strategies (`top4`, `top2`, `top6`, `exact`, `fill71`) mean
@@ -124,10 +145,10 @@ during reply token generation when a router-picked expert isn't in the RAM pool:
 and an NVMe SSD (internal or fast external USB-C; slow drives bottleneck decode).
 
 ```bash
-git clone https://github.com/jhdcho/solera-llm && cd solera-llm
+git clone https://github.com/jhdcho/nvspool && cd nvspool
 uv sync --extra serve
-uv run solera pull qwen36-35b
-uv run solera app qwen36-35b
+uv run nvspool pull qwen36-35b
+uv run nvspool app qwen36-35b
 ```
 
 `--extra serve` installs FastAPI and uvicorn, which `serve` and `app` need. `run` works without
@@ -140,8 +161,8 @@ Qwen4-35B-A3B needs a newer `mlx-lm` build than the pinned PyPI release (`ml-exp
 `--no-sync` to `uv run` (otherwise `uv run` reverts `mlx-lm` back to `uv.lock`):
 
 ```bash
-# 1. Install Solera (skip --extra serve if you only want terminal `solera run`)
-git clone https://github.com/jhdcho/solera-llm && cd solera-llm
+# 1. Install NVSpool (skip --extra serve if you only want terminal `nvspool run`)
+git clone https://github.com/jhdcho/nvspool && cd nvspool
 uv sync --extra serve
 
 # 2. Install MLX + mlx-lm with Qwen4 MoE support (once mlx-lm >= 0.33 is on PyPI, just upgrade it)
@@ -154,34 +175,34 @@ uv pip install "mlx>=0.32.4" \
 uv run --no-sync hf download mlx-community/Qwen4-35B-A3B-4bit-text \
   --local-dir ~/models/Qwen4-35B-A3B-4bit
 
-# 4. Run in terminal (`solera run`) or browser UI (`solera app`) — pick ONE storage mode:
+# 4. Run in terminal (`nvspool run`) or browser UI (`nvspool app`) — pick ONE storage mode:
 # Option A: Shared copy (recommended first try — ~1.5 GB extra disk, 1 s setup, keeps your folder)
-uv run --no-sync solera run qwen4-35b --storage shared --from ~/models/Qwen4-35B-A3B-4bit
+uv run --no-sync nvspool run qwen4-35b --storage shared --from ~/models/Qwen4-35B-A3B-4bit
 
 # Option B: Fast copy (needs ~31 GB extra disk during setup, ~30 s; delete original folder after)
-uv run --no-sync solera run qwen4-35b --from ~/models/Qwen4-35B-A3B-4bit
+uv run --no-sync nvspool run qwen4-35b --from ~/models/Qwen4-35B-A3B-4bit
 ```
 
-- Swap `solera run` for `solera app` to open the browser UI at `http://127.0.0.1:11500/`, or
-  `solera serve` for OpenCode / OpenAI clients.
-- To store Solera's copy on an external SSD, add `--store-dir /Volumes/YourSSD/solera-models/qwen4-35b`
-  (or set `SOLERA_HOME=/Volumes/YourSSD/solera`).
+- Swap `nvspool run` for `nvspool app` to open the browser UI at `http://127.0.0.1:11500/`, or
+  `nvspool serve` for OpenCode / OpenAI clients.
+- To store NVSpool's copy on an external SSD, add `--store-dir /Volumes/YourSSD/nvspool-models/qwen4-35b`
+  (or set `NVSPOOL_HOME=/Volumes/YourSSD/nvspool`).
 - After the first setup, later runs don't need `--from`:
-  `uv run --no-sync solera run qwen4-35b --storage shared` (or without `--storage shared` for fast).
+  `uv run --no-sync nvspool run qwen4-35b --storage shared` (or without `--storage shared` for fast).
 
 ## Get a model
 
 ### Download
 
 ```bash
-uv run solera pull qwen36-35b
+uv run nvspool pull qwen36-35b
 ```
 
 `pull` first looks for a copy you already have, in LM Studio's model folders or the Hugging Face
 cache. To be reused, that copy must have the same model type and checkpoint name as the profile,
 4-bit quantization, and every shard present. Otherwise `pull` downloads from Hugging Face; it checks
 free disk space first, and an interrupted download resumes. It then builds the fast copy under
-`~/.solera/models/` (set `SOLERA_HOME` to move it), checks 40 random expert records against the
+`~/.nvspool/models/` (set `NVSPOOL_HOME` to move it), checks 40 random expert records against the
 source, and deletes the download.
 
 | Flag | Effect |
@@ -197,20 +218,20 @@ source, and deletes the download.
 
 Download any `mlx-lm`-formatted checkpoint (from `mlx-community`, `unsloth`, LM Studio's MLX
 downloads, or your own `mlx_lm.convert` run) and pass `--from <dir>` once to `run`, `app` or
-`serve`. Solera packs or indexes it automatically and verifies the copy; later runs find it without
+`serve`. NVSpool packs or indexes it automatically and verifies the copy; later runs find it without
 `--from`.
 
 ```bash
 # Fast copy (packs experts.bin — plus ple.bin on Qwen4 — then you can delete the original download)
-uv run solera app qwen36-35b --from ~/path/to/Qwen3.6-35B-A3B-4bit
-uv run --no-sync solera app qwen4-35b --from ~/path/to/Qwen4-35B-A3B-4bit   # after Qwen4 mlx-lm step above
+uv run nvspool app qwen36-35b --from ~/path/to/Qwen3.6-35B-A3B-4bit
+uv run --no-sync nvspool app qwen4-35b --from ~/path/to/Qwen4-35B-A3B-4bit   # after Qwen4 mlx-lm step above
 
 # Shared copy (~1.3–1.5 GB extra disk; streams experts and Qwen4 PLE straight from your download)
-uv run solera app qwen36-35b --storage shared --from ~/path/to/Qwen3.6-35B-A3B-4bit
-uv run --no-sync solera app qwen4-35b --storage shared --from ~/path/to/Qwen4-35B-A3B-4bit
+uv run nvspool app qwen36-35b --storage shared --from ~/path/to/Qwen3.6-35B-A3B-4bit
+uv run --no-sync nvspool app qwen4-35b --storage shared --from ~/path/to/Qwen4-35B-A3B-4bit
 ```
 
-Any `run`, `app` or `serve` command accepts `--from` (plus `--store-dir <dir>` to place the Solera
+Any `run`, `app` or `serve` command accepts `--from` (plus `--store-dir <dir>` to place the NVSpool
 copy on another drive). The checkpoint must be in `mlx-lm` format (`mlx_lm.convert` layout):
 
 - `config.json` plus sharded `*.safetensors` with `model.safetensors.index.json`.
@@ -237,9 +258,9 @@ one.
 | Your checkpoint | Can be deleted afterwards | Must stay where it is, unchanged (checked on each open) |
 
 `--side` (shared only) also copies the scales and biases, about 6% of the expert bytes, so each
-expert takes 4 reads instead of 9. `--store-dir` picks where the copy goes. Solera never
+expert takes 4 reads instead of 9. `--store-dir` picks where the copy goes. NVSpool never
 overwrites a directory that holds something else. [docs/STORAGE.md](docs/STORAGE.md) covers the
-lower-level `pack`, `index`, `verify` and `inspect` commands. `solera inspect <checkpoint>` reads
+lower-level `pack`, `index`, `verify` and `inspect` commands. `nvspool inspect <checkpoint>` reads
 only the headers and reports whether a model suits this approach.
 
 ## Run
@@ -247,7 +268,7 @@ only the headers and reports whether a model suits this approach.
 ### Terminal chat
 
 ```bash
-uv run solera run qwen36-35b
+uv run nvspool run qwen36-35b
 ```
 
 In-chat commands: `/set strategy <name>`, `/set context <N>`, `/stats`, `/clear`, `/bye`.
@@ -256,8 +277,8 @@ In-chat commands: `/set strategy <name>`, `/set context <N>`, `/stats`, `/clear`
 ### Browser app
 
 ```bash
-uv run solera app               # opens the browser with no model loaded; pick one there
-uv run solera app qwen36-35b    # loads qwen36-35b first
+uv run nvspool app               # opens the browser with no model loaded; pick one there
+uv run nvspool app qwen36-35b    # loads qwen36-35b first
 ```
 
 This starts the server and opens `http://127.0.0.1:11500/`. The page has:
@@ -269,9 +290,9 @@ This starts the server and opens `http://127.0.0.1:11500/`. The page has:
 - File attachments: text, code, CSV, JSON, Markdown, HTML, DOCX/RTF and PDF (extracted locally
   using macOS `textutil` / `PDFKit`, or optional `pypdf` / `pdftotext`, and never saved to disk).
 - Optional web search, off by default. Bring your own Brave, Tavily or Exa key, or a SearXNG URL,
-  or use "Open" (Wikipedia and arXiv). Set it in Settings (saved to `$SOLERA_HOME/web.toml`, default
-  `~/.solera/web.toml`, mode 0600) or with `SOLERA_WEB_PROVIDER`, `SOLERA_WEB_API_KEY` and
-  `SOLERA_SEARXNG_URL`. Attached files are never sent to the search provider. Nothing else leaves
+  or use "Open" (Wikipedia and arXiv). Set it in Settings (saved to `$NVSPOOL_HOME/web.toml`, default
+  `~/.nvspool/web.toml`, mode 0600) or with `NVSPOOL_WEB_PROVIDER`, `NVSPOOL_WEB_API_KEY` and
+  `NVSPOOL_SEARXNG_URL`. Attached files are never sent to the search provider. Nothing else leaves
   the machine.
 - Local chat history sidebar (stored in browser `localStorage`) and per-reply prefill and decode
   tok/s stats.
@@ -279,8 +300,8 @@ This starts the server and opens `http://127.0.0.1:11500/`. The page has:
 ### Server
 
 ```bash
-uv run solera serve qwen36-35b
-uv run solera serve --lazy --models-dir /Volumes/External/solera-models
+uv run nvspool serve qwen36-35b
+uv run nvspool serve --lazy --models-dir /Volumes/External/nvspool-models
 ```
 
 The server listens on `127.0.0.1:11500` by default; set `--host` and `--port` to change it. It
@@ -314,7 +335,7 @@ With no model argument, or with `--lazy`, the server starts with nothing loaded 
 loads a model on the first `/v1/models/load` or chat request that names one. `--models-dir DIR`
 (repeatable) adds a directory to search for ready copies, named `<profile>` (fast) or
 `<profile>-shared`. To see what a running server holds and what its last request did, run
-`uv run solera ps`.
+`uv run nvspool ps`.
 
 ### Flags for `run`, `app` and `serve`
 
@@ -326,18 +347,18 @@ loads a model on the first `/v1/models/load` or chat request that names one. `--
 | `--context N` | Prompt plus reply limit in tokens (default: 65536; KV cache grows dynamically with prompt length, so larger active contexts use more RAM) |
 | `--storage fast\|shared`, `--from`, `--store-dir`, `--side` | See [Get a model](#get-a-model) |
 
-`uv run solera --help` lists every command.
+`uv run nvspool --help` lists every command.
 
 ## How it works
 
-Solera loads the model with mlx-lm, then swaps each MoE layer's experts module for a pooled one
+NVSpool loads the model with mlx-lm, then swaps each MoE layer's experts module for a pooled one
 (and on Qwen4, also swaps layer 1's 11.5 GB n-gram lookup tables for a disk-backed, bit-exact row
 cache in `ple.bin`). The remaining weights (attention, embeddings, norms, routers, shared experts
 and dense layers) are loaded from `core.safetensors` and stay in RAM: about 1.4–1.5 GB on Qwen3.6,
 Qwen4 and Gemma 4, 1.1 GB on GLM-4.7-Flash. Vision towers and MTP heads are skipped.
 
 **Experts on disk (why not `mmap`, and SSD wear).** Standard `mmap` lets macOS pull the whole 20 GB
-checkpoint into page cache, starving other apps and causing swap thrashing. Instead, Solera opens
+checkpoint into page cache, starving other apps and causing swap thrashing. Instead, NVSpool opens
 the expert store with `F_NOCACHE` (page cache bypassed) and manages its own fixed-size pool. The
 fast copy stores each expert as one page-aligned record in `experts.bin` (one `pread` per expert);
 the shared copy reads the same bytes directly from the checkpoint's stacked tensors (9 ranges per
@@ -355,11 +376,11 @@ attention runs chunk by chunk, then the experts are read in groups of at most ca
 thread reads the next group while the GPU computes the current one. The last groups read are the
 experts the prompt's final tokens wanted most, and they become the pool, so the reply starts warm.
 
-**Reply tokens (decode prefetch).** While layer *l* computes, Solera runs layer *l+1*'s router on
+**Reply tokens (decode prefetch).** While layer *l* computes, NVSpool runs layer *l+1*'s router on
 layer *l*'s input and reads its predicted top *k* early: k = 4 on Qwen3.6, 2 on GLM, off on Gemma.
 
 **Long contexts.** At head dims 256 and 512, MLX's fused attention builds the full score matrix,
-which grows with chunk × context. With `attn_budget_mb` (256 MB by default) Solera splits prefill
+which grows with chunk × context. With `attn_budget_mb` (256 MB by default) NVSpool splits prefill
 attention into blocks of query rows to bound it. Each row still sees the same keys, so only
 rounding changes.
 

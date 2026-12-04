@@ -22,8 +22,8 @@ import mlx.core as mx
 if os.environ.get("PF_CPU"):
     mx.set_default_device(mx.cpu)
 
-from solera.policy import Policy
-from solera.session import Session
+from nvspool.policy import Policy
+from nvspool.session import Session
 from tests.test_sweep import FakeStore, TestRuntime, tiny_model
 
 CAP, NEW = 12, 24

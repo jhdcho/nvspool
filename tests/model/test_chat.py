@@ -2,7 +2,7 @@
 tokenizer (chat template, tool parser), every MoE block pooled under a cap, the
 store in memory. No checkpoint weights are read.
 
-    python -m tests.model.test_chat     # needs the Qwen3.6 tokenizer files under $SOLERA_HOME
+    python -m tests.model.test_chat     # needs the Qwen3.6 tokenizer files under $NVSPOOL_HOME
 """
 
 import json
@@ -13,12 +13,12 @@ import mlx.nn as nn
 from mlx_lm.models import qwen3_next
 from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-from solera.profile import model_dir
-from solera.chat import Engine, repl, split_tool_blocks
-from solera.profile import Profile, resolve, split_name
+from nvspool.profile import model_dir
+from nvspool.chat import Engine, repl, split_tool_blocks
+from nvspool.profile import Profile, resolve, split_name
 from tests.test_sweep import TestRuntime
 
-PACKED = Path(model_dir("models/qwen36-35b"))   # the real model under $SOLERA_HOME; parts that need it skip without it
+PACKED = Path(model_dir("models/qwen36-35b"))   # the real model under $NVSPOOL_HOME; parts that need it skip without it
 TOOLS = [{"type": "function", "function": {
     "name": "read", "description": "Read a file",
     "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]
@@ -161,7 +161,7 @@ def test_repl():
 
 def test_server():
     from fastapi.testclient import TestClient
-    from solera.serve import Worker, create_app
+    from nvspool.serve import Worker, create_app
     holder = {}
 
     def make():
@@ -228,7 +228,7 @@ def test_server():
 def test_stop_strings():
     """A stop string split across tokens never reaches the stream, stop strings end generation
     without a text callback too, and an unfinished hidden block stays hidden."""
-    from solera.chat import prefetch_for
+    from nvspool.chat import prefetch_for
     eng = tiny_engine()
     msgs = [{"role": "user", "content": "Hi"}]
     text = "hello END world and more words after it"
@@ -257,7 +257,7 @@ def test_stop_strings():
 
 if __name__ == "__main__":
     if not (PACKED / "tokenizer.json").exists():
-        raise SystemExit(f"skipped: needs the Qwen3.6 tokenizer in {PACKED} (set SOLERA_HOME)")
+        raise SystemExit(f"skipped: needs the Qwen3.6 tokenizer in {PACKED} (set NVSPOOL_HOME)")
     print("split", test_split())
     print("turns", test_turns())
     print("stop", test_stop_and_cancel())

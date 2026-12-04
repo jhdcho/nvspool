@@ -6,7 +6,7 @@ dist/
 build/
 *.egg-info/
 *.npz
-# model copies; Solera keeps them under $SOLERA_HOME (default ~/.solera), never in the repository
+# model copies; NVSpool keeps them under $NVSPOOL_HOME (default ~/.nvspool), never in the repository
 models/
 *.safetensors
 experts.bin

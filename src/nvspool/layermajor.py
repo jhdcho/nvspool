@@ -60,9 +60,9 @@ except ImportError:
     from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 from mlx_lm.models.cache import make_prompt_cache
 
-from solera.session import KEY, Session, _cache_arrays
-from solera.store import NP_DTYPE, ExpertStore, _aligned, _pread_full
-from solera.sweep import RECENT
+from nvspool.session import KEY, Session, _cache_arrays
+from nvspool.store import NP_DTYPE, ExpertStore, _aligned, _pread_full
+from nvspool.sweep import RECENT
 
 PIECE = 4    # experts per pread call: large reads, still spread over the store's threads
 
@@ -561,7 +561,7 @@ def prefill(rt, model, cache, ids, chunk, pos0=0, snap=None, overlap=True, prefe
     results run to run. The default scatter-add (`acc.at[n].add(y)`) repeats a token's row when
     it picked several experts of the same read group, and a GPU scatter with repeated indices
     adds in no fixed order (float32 rounding then varies; measured at 20k: last-token logits
-    differ by up to 0.27 between identical runs, and replies diverge; src/solera/probe_det.py).
+    differ by up to 0.27 between identical runs, and replies diverge; src/nvspool/probe_det.py).
     With it on, each group's (token, pick) pairs are split by a token's occurrence count
     within the group, so every add has unique rows; the adds run in a fixed order. No extra
     memory; a few more small adds per group.

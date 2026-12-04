@@ -1,8 +1,8 @@
 """OpenAI-compatible server with optional wrapper (lazy-load) mode and live model switching.
 
-    python -m solera serve [model] [--port 11500] [--host 127.0.0.1] [--context T] [--models-dir DIR] [--lazy]
-    python -m solera app   [model] [--port 11500] [--context T] [--models-dir DIR] [--lazy]
-    python -m solera ps    [--port 11500]
+    python -m nvspool serve [model] [--port 11500] [--host 127.0.0.1] [--context T] [--models-dir DIR] [--lazy]
+    python -m nvspool app   [model] [--port 11500] [--context T] [--models-dir DIR] [--lazy]
+    python -m nvspool ps    [--port 11500]
 
 Start with a designated model to preload it immediately (while still allowing live switching
 to sibling models on disk), or omit the model / pass --lazy to open immediately at 0 GB MLX
@@ -53,7 +53,7 @@ class Job:
 
 
 def _idle_status(started, context=None):
-    from solera.sysmem import rusage
+    from nvspool.sysmem import rusage
     fp = rusage()
     try:
         import mlx.core as mx
@@ -140,7 +140,7 @@ class Worker(threading.Thread):
         return eng
 
     def _load_model(self, name=None, strategy=None, ram_gb=None, context=None):
-        from solera.profile import validate_context
+        from nvspool.profile import validate_context
         ctx = validate_context(context) if context is not None else None
         if ctx is not None:
             self.default_context = ctx
@@ -220,7 +220,7 @@ class Worker(threading.Thread):
                     args["on_reasoning"] = lambda t: job.emit(("reasoning", t))
                     args["stop"] = job.cancel.is_set
                     if use_web:
-                        from solera.web import WebResearchPipeline, load_config
+                        from nvspool.web import WebResearchPipeline, load_config
                         cfg = web_config if web_config is not None else load_config()
                         pipeline = WebResearchPipeline(self.engine.complete)
                         res = pipeline.run(
@@ -321,10 +321,10 @@ def create_app(worker):
     from fastapi import FastAPI, Request
     from fastapi.responses import HTMLResponse, StreamingResponse
 
-    from solera.chat import ImageContent
-    from solera.profile import split_name
+    from nvspool.chat import ImageContent
+    from nvspool.profile import split_name
 
-    app = FastAPI(title="solera")
+    app = FastAPI(title="nvspool")
 
     def engine():
         return worker.engine
@@ -380,7 +380,7 @@ def create_app(worker):
 
     @app.post("/v1/models/load")
     async def load_model(request: Request):
-        from solera.profile import validate_context
+        from nvspool.profile import validate_context
         try:
             body = await request.json()
         except Exception:
@@ -464,7 +464,7 @@ def create_app(worker):
         max_chars = body.get("max_chars")
         if max_chars is not None and (isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0):
             return _error(400, "max_chars must be a positive integer")
-        from solera.files import DEFAULT_MAX_CHARS, extract_base64
+        from nvspool.files import DEFAULT_MAX_CHARS, extract_base64
         try:
             return await asyncio.to_thread(
                 extract_base64, filename, content_b64, max_chars=max_chars or DEFAULT_MAX_CHARS
@@ -474,7 +474,7 @@ def create_app(worker):
 
     @app.get("/v1/web/config")
     def get_web_config():
-        from solera.web import public_config
+        from nvspool.web import public_config
         return public_config()
 
     @app.post("/v1/web/config")
@@ -485,7 +485,7 @@ def create_app(worker):
             return _error(400, "body is not JSON")
         if not isinstance(body, dict):
             return _error(400, "body must be a JSON object")
-        from solera.web import public_config, save_config
+        from nvspool.web import public_config, save_config
         try:
             cfg = save_config(body.get("provider"), body.get("api_key"), body.get("searxng_url"))
         except ValueError as err:
@@ -494,7 +494,7 @@ def create_app(worker):
 
     @app.get("/", response_class=HTMLResponse)
     def index():
-        from solera.webui import BASELINE_HTML
+        from nvspool.webui import BASELINE_HTML
         return BASELINE_HTML
 
     @app.post("/v1/chat/completions")
@@ -538,7 +538,7 @@ def create_app(worker):
         if isinstance(stop, str):
             stop = [stop]
         try:
-            from solera.chat import normalize_messages
+            from nvspool.chat import normalize_messages
             normalize_messages(messages)          # reject images and bad parts before queueing
         except ImageContent as err:
             return _error(400, str(err))
@@ -562,10 +562,10 @@ def create_app(worker):
             return _error(400, "web_mode must be 'quick' or 'deep'")
         web_config = None
         if use_web:
-            from solera.web import load_config
+            from nvspool.web import load_config
             web_config = load_config()
             if not web_config.configured:
-                return _error(400, "web search is not configured; set SOLERA_WEB_PROVIDER or configure it in Web Setup")
+                return _error(400, "web search is not configured; set NVSPOOL_WEB_PROVIDER or configure it in Web Setup")
 
         def _num(val, cast, default=None):
             if val is None:
@@ -630,11 +630,11 @@ def create_app(worker):
                 msg["tool_calls"] = calls
             out = {"id": cid, "object": "chat.completion", "created": created, "model": result["stats"]["model"],
                    "choices": [{"index": 0, "message": msg, "finish_reason": result["finish_reason"]}],
-                   "usage": result["usage"], "solera_stats": _turn_stats(result)}
+                   "usage": result["usage"], "nvspool_stats": _turn_stats(result)}
             if result.get("sources"):
-                out["solera_sources"] = result["sources"]
+                out["nvspool_sources"] = result["sources"]
             if result.get("queries"):
-                out["solera_queries"] = result["queries"]
+                out["nvspool_queries"] = result["queries"]
             return out
 
         include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
@@ -665,9 +665,9 @@ def create_app(worker):
                     elif item[0] == "reasoning":
                         yield chunk({"reasoning_content": item[1]})
                     elif item[0] == "status":
-                        yield chunk({}, extra={"solera_status": item[1]})
+                        yield chunk({}, extra={"nvspool_status": item[1]})
                     elif item[0] == "sources":
-                        yield chunk({}, extra={"solera_sources": item[1]})
+                        yield chunk({}, extra={"nvspool_sources": item[1]})
                     elif item[0] == "error":
                         err = {"error": {"message": str(item[1]), "type": "server_error"}}
                         yield f"data: {json.dumps(err)}\n\n"
@@ -676,7 +676,7 @@ def create_app(worker):
                         calls = _tool_calls(engine(), r["tool_texts"], tools, True)
                         if calls:
                             yield chunk({"tool_calls": calls})
-                        yield chunk({}, r["finish_reason"], extra={"solera_stats": _turn_stats(r)})
+                        yield chunk({}, r["finish_reason"], extra={"nvspool_stats": _turn_stats(r)})
                         if include_usage:
                             yield chunk(None, usage=r["usage"], choices=False)
                 yield "data: [DONE]\n\n"
@@ -708,7 +708,7 @@ def serve(make_engine=None, host="127.0.0.1", port=11500, open_browser=False,
         print(f"serving {', '.join(e.p.model_names())} (default {e.p.name}:{e.strategy}, cap {e.p.cap}, "
               f"context {e.p.context}, path {e.p.path}) on {url}{extra}", flush=True)
     else:
-        names = ", ".join(avail) if avail else "none found (run 'solera pull <model>' or pass '--models-dir')"
+        names = ", ".join(avail) if avail else "none found (run 'nvspool pull <model>' or pass '--models-dir')"
         ctx_note = f", context {default_context}" if default_context else ""
         print(f"wrapper mode on {url} — no model loaded yet (available: {names}{ctx_note})", flush=True)
     print(f"baseline web app: {url}/", flush=True)
@@ -720,12 +720,12 @@ def serve(make_engine=None, host="127.0.0.1", port=11500, open_browser=False,
 
 def ps(port=11500, host="127.0.0.1"):
     import urllib.request
-    from solera.chat import format_stats
+    from nvspool.chat import format_stats
     try:
         with urllib.request.urlopen(f"http://{host}:{port}/stats", timeout=5) as r:
             s = json.loads(r.read())
     except OSError as err:
-        print(f"no solera server on {host}:{port} ({err})")
+        print(f"no nvspool server on {host}:{port} ({err})")
         return 1
     print(format_stats(s))
     print(f"busy {s.get('busy')}, queued {s.get('queued')}")
@@ -733,7 +733,7 @@ def ps(port=11500, host="127.0.0.1"):
 
 
 def main(argv, open_browser=False):
-    ap = argparse.ArgumentParser(prog="solera app" if open_browser else "solera serve")
+    ap = argparse.ArgumentParser(prog="nvspool app" if open_browser else "nvspool serve")
     ap.add_argument("model", nargs="?", default=None,
                     help="model to preload at startup (omit to start in wrapper mode and pick in the browser)")
     ap.add_argument("--host", default="127.0.0.1")
@@ -746,9 +746,9 @@ def main(argv, open_browser=False):
                     help="directory containing ready fast/shared model stores to expose for switching (repeatable)")
     ap.add_argument("--lazy", action="store_true",
                     help="start immediately without preloading a model; load on selection in the browser or API")
-    from solera import storage
-    from solera.chat import open_engine
-    from solera.profile import resolve, split_name, validate_context
+    from nvspool import storage
+    from nvspool.chat import open_engine
+    from nvspool.profile import resolve, split_name, validate_context
     storage.add_args(ap)
     a = ap.parse_args(argv)
     if a.context is not None:
@@ -800,7 +800,7 @@ def app_main(argv):
 
 
 def ps_main(argv):
-    ap = argparse.ArgumentParser(prog="solera ps")
+    ap = argparse.ArgumentParser(prog="nvspool ps")
     ap.add_argument("--port", type=int, default=11500)
     ap.add_argument("--host", default="127.0.0.1")
     a = ap.parse_args(argv)

@@ -20,12 +20,12 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten
 from mlx_lm.utils import _get_classes
 
-from solera.core import Runtime
-from solera.inspect import inspect as inspect_ckpt
-from solera.layermajor import LayerMajorSession
-from solera.profile import resolve
-from solera.session import Session
-from solera.store import index, pack, verify
+from nvspool.core import Runtime
+from nvspool.inspect import inspect as inspect_ckpt
+from nvspool.layermajor import LayerMajorSession
+from nvspool.profile import resolve
+from nvspool.session import Session
+from nvspool.store import index, pack, verify
 
 
 def _has_qwen4():
@@ -161,7 +161,7 @@ class TestQwen4(unittest.TestCase):
     def _open_rt(self, store_dir, cap=8, strategy="exact", fast=True, prefetch=0):
         # Monkey-patch load_tokenizer so we do not need a real HF tokenizer on disk
         from unittest.mock import patch
-        with patch("solera.core.load_tokenizer", return_value=_FakeTokenizer()):
+        with patch("nvspool.core.load_tokenizer", return_value=_FakeTokenizer()):
             return Runtime(store_dir, cap=cap, strategy=strategy, path="C",
                            fast=fast, prefetch=prefetch, threads=2)
 
@@ -179,7 +179,7 @@ class TestQwen4(unittest.TestCase):
 
     def test_qwen4_reasoning_effort_mapping(self):
         """Qwen4 chat template uses off/low/high/xhigh rather than none/medium."""
-        from solera.chat import Engine
+        from nvspool.chat import Engine
 
         seen = []
 

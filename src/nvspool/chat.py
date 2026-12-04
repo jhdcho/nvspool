@@ -1,10 +1,10 @@
 """The chat engine and the terminal chat.
 
-    python -m solera run qwen36-35b[:strategy] [--cap N | --ram-gb G] [--path A|B|C] [--max-tokens N] [--temp T]
+    python -m nvspool run qwen36-35b[:strategy] [--cap N | --ram-gb G] [--path A|B|C] [--max-tokens N] [--temp T]
 
 In the chat: /set strategy top6, /stats, /clear, /bye.
 
-`Engine` is shared with the server (src/solera/serve.py): it renders messages with the
+`Engine` is shared with the server (src/nvspool/serve.py): it renders messages with the
 model's chat template (thinking off, as in every experiment), prefills through
 `Session` (chunked sweep, prefix reuse), decodes under the chosen strategy, streams
 text with tool-call blocks held back, and parses tool calls with mlx-lm's own parser.
@@ -24,9 +24,9 @@ import time
 
 import mlx.core as mx
 
-from solera.profile import STRATEGIES, resolve, validate_context
-from solera.session import Session
-from solera.sysmem import rusage
+from nvspool.profile import STRATEGIES, resolve, validate_context
+from nvspool.session import Session
+from nvspool.sysmem import rusage
 
 
 class ImageContent(ValueError):
@@ -224,12 +224,12 @@ class Engine:
         # Every product (run, serve, the web page) builds an Engine, so the prefill attention
         # bound is set here once, from the profile (attn_budget_mb; 0 = stock).
         if profile.attn_budget_mb:
-            from solera import attention
+            from nvspool import attention
             attention.install(profile.attn_budget_mb)
         kw = dict(chunk=profile.chunk, prefix_entries=profile.prefix_entries,
                   prefix_bytes=int(profile.prefix_cache_gb * 2**30))
         if profile.prefill == "layer_major":
-            from solera.layermajor import LayerMajorSession
+            from nvspool.layermajor import LayerMajorSession
             self.session = LayerMajorSession(rt, overlap=profile.prefill_overlap,
                                              prefetch_min=profile.prefetch_min,
                                              deterministic=profile.prefill_deterministic,
@@ -566,9 +566,9 @@ def prefetch_for(profile, strategy):
 
 
 def open_engine(model, cap=None, path=None, strategy=None, ram_gb=None, store=None, context=None):
-    """store: a model directory to open instead of the profile's (solera.storage.ensure).
+    """store: a model directory to open instead of the profile's (nvspool.storage.ensure).
     context: optional context limit in tokens replacing the profile's default."""
-    from solera.core import Runtime
+    from nvspool.core import Runtime
     p = resolve(model, cap=cap, path=path, strategy=strategy, ram_gb=ram_gb, context=context)
     if store:
         p.packed = str(store)
@@ -578,7 +578,7 @@ def open_engine(model, cap=None, path=None, strategy=None, ram_gb=None, store=No
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(prog="solera run")
+    ap = argparse.ArgumentParser(prog="nvspool run")
     ap.add_argument("model", nargs="?", default="qwen36-35b")
     ap.add_argument("--cap", type=int)
     ap.add_argument("--ram-gb", type=int, help="memory tier from the profile's tiers table (e.g. 10, 8, 6)")
@@ -586,7 +586,7 @@ def main(argv):
     ap.add_argument("--path")
     ap.add_argument("--max-tokens", type=int)
     ap.add_argument("--temp", type=float, default=0.0)
-    from solera import storage
+    from nvspool import storage
     storage.add_args(ap)
     a = ap.parse_args(argv)
     if a.context is not None:

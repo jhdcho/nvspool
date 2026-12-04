@@ -17,8 +17,8 @@ PROFILES = Path(__file__).with_name("profiles.toml")
 
 
 def home():
-    """Where Solera keeps models: $SOLERA_HOME, else ~/.solera."""
-    return Path(os.environ.get("SOLERA_HOME") or "~/.solera").expanduser()
+    """Where NVSpool keeps models: $NVSPOOL_HOME, else ~/.nvspool."""
+    return Path(os.environ.get("NVSPOOL_HOME") or "~/.nvspool").expanduser()
 
 
 def model_dir(value):
@@ -81,13 +81,13 @@ class Profile:
     prefill_macro_chunk: int = 0   # layer-major outer macro-chunk in tokens (0 = whole prompt)
     prefill_overlap: bool = True   # layer-major: read the next expert group while computing this one
     prefetch_min: int = 4096       # layer-major: blind read of each next layer's first group from this length
-    prefill_deterministic: bool = True   # layer-major: fixed-order expert sums, bit-identical run to run (src/solera/probe_det.py)
+    prefill_deterministic: bool = True   # layer-major: fixed-order expert sums, bit-identical run to run (src/nvspool/probe_det.py)
     decode_prefetch: int = 0       # reply tokens: read layer l+1's predicted top k during layer l (0 = off; router-prefetch-sim.md)
     thinking: bool = False
     ram_gb: int = 10               # the tier this profile resolved to (None when cap was given directly)
     tiers: dict = field(default_factory=lambda: dict(TIER_CAP))
     strategies: tuple = ("exact", "top6", "top4", "fill71")
-    repo: str = ""                 # default Hugging Face repo for `solera pull`
+    repo: str = ""                 # default Hugging Face repo for `nvspool pull`
     size_gb: float = 0.0           # approximate 4-bit download size for disk preflight
     model_types: tuple = ()        # config.json model_type values for local discovery
     extra: dict = field(default_factory=dict)
@@ -114,7 +114,7 @@ def _default_ram_for_host(host_ram_tiers, fallback_ram, host_gb=None):
     if not host_ram_tiers:
         return int(fallback_ram)
     if host_gb is None:
-        from solera.sysmem import host_ram_gb
+        from nvspool.sysmem import host_ram_gb
         host_gb = host_ram_gb()
     if host_gb is None:
         return int(fallback_ram)
