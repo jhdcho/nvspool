@@ -136,7 +136,17 @@ class Runtime:
         config = json.loads((self.root / "config.json").read_text())
         if config.get("model_type") in ("inkling2", "inkling2_loop") and self.man.get("skipped_bytes", {}).get("vision_tower"):
             config = dict(config, vision_config=None)
-        model_class, args_class = _get_classes(config=config)
+        try:
+            model_class, args_class = _get_classes(config=config)
+        except ValueError as exc:
+            mt = config.get("model_type")
+            if mt in ("qwen4_moe", "qwen4_exp"):
+                raise RuntimeError(
+                    f"model_type {mt!r} requires a newer mlx-lm with Qwen4 MoE support "
+                    "(ml-explore/mlx-lm PR #2140 or mlx-lm >= 0.33). "
+                    "Upgrade mlx-lm before loading this model."
+                ) from exc
+            raise
         model = model_class(args_class.from_dict(config))
         self.pooled = {}
         self.blocks = {}

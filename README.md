@@ -86,13 +86,22 @@ for containers, IDEs and the rest of your dev stack.
 | Profile | Checkpoint | Size | Tiers (GB) | Strategies (default first) |
 |---|---|---:|---|---|
 | `qwen36-35b` | `mlx-community/Qwen3.6-35B-A3B-4bit` | 20.4 GB | 10, 15 | `top4`, `top6`, `exact`, `fill71` |
+| `qwen4-35b` *(preview)*¹ | `mlx-community/Qwen4-35B-A3B-4bit-text` | 31.3 GB | 10, 15 | `top4`, `top6`, `top2`, `exact`, `fill71` |
 | `gemma4-26b` | `mlx-community/gemma-4-26b-a4b-it-4bit` | 15.3 GB | 6, 8, 10 | `top4`, `exact` |
 | `glm47-flash` | `mlx-community/GLM-4.7-Flash-4bit` | 16.9 GB | 10 | `top2`, `exact` |
 
+¹ **Qwen4-35B-A3B (`qwen4-35b`)** offloads both its 16.9 GiB routed experts and its 10.7 GiB PLE
+n-gram tables from SSD (bit-exact PLE, 1.51 GiB always-resident text core), running the 31–32 GB
+56B-parameter checkpoint in **7.7 GB peak RAM** (`23.5 tok/s` on `top4`, `29.4 tok/s` on `top2`,
+`16.4 tok/s` on `exact`, and `765 tok/s` prefill / `19.2 tok/s` decode / `9.2 GB` peak RAM at 34.5k
+context on an external NVMe SSD). It currently requires an `mlx-lm` build with Qwen4 MoE support
+(upstream `ml-explore/mlx-lm#2140` / `mlx-lm >= 0.33`), so point the CLI at a local MLX download
+with `--from` (below) until `mlx-lm` ships the release on PyPI.
+
 The default tier is 10 GB and the default context limit is 65,536 (64K). All profiles are
 **text-only** (vision towers are skipped; image inputs return HTTP 400). Profiles live in
-[src/solera/profiles.toml](src/solera/profiles.toml). Each model keeps its own licence (Qwen3.6:
-Apache-2.0; GLM-4.7-Flash: MIT; Gemma 4: see its model card).
+[src/solera/profiles.toml](src/solera/profiles.toml). Each model keeps its own licence (Qwen3.6 /
+Qwen4: Apache-2.0; GLM-4.7-Flash: MIT; Gemma 4: see its model card).
 
 ### What the strategies (`top4`, `top2`, `top6`, `exact`, `fill71`) mean
 
@@ -151,32 +160,45 @@ source, and deletes the download.
 
 ### Use a checkpoint you already have
 
-Pass `--from <dir>` once to `run`, `app` or `serve`. Later runs find the copy without it.
+Download any `mlx-lm`-formatted checkpoint (from `mlx-community`, `unsloth`, LM Studio's MLX
+downloads, or your own `mlx_lm.convert` run) and pass `--from <dir>` once to `run`, `app` or
+`serve`. Solera packs or indexes it automatically and verifies the copy; later runs find it without
+`--from`.
 
 ```bash
-uv run solera run qwen36-35b --from ~/path/to/Qwen3.6-35B-A3B-4bit                   # fast copy
-uv run solera run qwen36-35b --storage shared --from ~/path/to/Qwen3.6-35B-A3B-4bit  # shared copy
+# Fast copy (packs experts.bin — plus ple.bin on Qwen4 — then you can delete the original download)
+uv run solera app qwen36-35b --from ~/path/to/Qwen3.6-35B-A3B-4bit
+uv run solera app qwen4-35b  --from ~/path/to/Qwen4-35B-A3B-4bit
+
+# Shared copy (~1.3–1.5 GB extra disk; streams experts and Qwen4 PLE straight from your download)
+uv run solera app qwen36-35b --storage shared --from ~/path/to/Qwen3.6-35B-A3B-4bit
+uv run solera app qwen4-35b  --storage shared --from ~/path/to/Qwen4-35B-A3B-4bit
 ```
 
-The checkpoint must be in MLX format, as `mlx_lm.convert` writes it: the `mlx-community` repos
-above, or LM Studio's MLX downloads of them. Specifically:
+Any `run`, `app` or `serve` command accepts `--from` (plus `--store-dir <dir>` to place the Solera
+copy on another drive). The checkpoint must be in `mlx-lm` format (`mlx_lm.convert` layout):
 
 - `config.json` plus sharded `*.safetensors` with `model.safetensors.index.json`.
-- Routed experts stacked into one `[experts, …]` tensor per projection (mlx-lm's `switch_mlp`
-  layout).
-- Quantized experts: MLX affine quantization given in `config.json`'s `quantization` field, or
-  nvfp4/mxfp4/mxfp8. The tiers are sized for the 4-bit checkpoints listed above.
-- A `model_type` that the installed mlx-lm can build.
+- Routed experts stacked into one `[experts, …]` tensor per projection (`switch_mlp` layout). For
+  Qwen4, per-head PLE tables (`ngram_embedding.{0..15}.*`, as in `mlx-community/*-4bit`,
+  `mlx-community/*-4bit-text`, and `unsloth/Qwen4-35B-A3B-MLX-4bit`; `mlx-vlm`'s 128-shard
+  `shards.{0..127}` layout is not supported yet).
+- Quantized experts: MLX affine quantization in `config.json`'s `quantization` field (including
+  mixed-bit per-module overrides such as Unsloth's 8-bit core + 4-bit experts), or
+  `nvfp4`/`mxfp4`/`mxfp8`. The tiers are sized for 4-bit checkpoints.
+- A `model_type` that the installed `mlx-lm` can build (`qwen4-35b` currently needs an `mlx-lm`
+  build with `ml-explore/mlx-lm#2140` / `mlx-lm >= 0.33`).
 
 GGUF files, the original Hugging Face BF16/FP8 releases (one tensor per expert), and GPTQ/AWQ
-checkpoints don't work. Convert them with `mlx_lm.convert` first. `--from` doesn't check that the
-checkpoint matches the profile you name, so pass the right one.
+checkpoints don't work directly — convert them with `mlx_lm.convert --hf-path <repo> -q --q-bits 4`
+first. `--from` doesn't check that the checkpoint matches the profile you name, so pass the right
+one.
 
 | | Fast copy (default) | Shared copy (`--storage shared`) |
 |---|---|---|
-| What it writes | `experts.bin` with each expert as one page-aligned record, plus the core | Only the core and an index; experts are read from your checkpoint |
-| Extra disk | About the model's size | About 1.3 GB |
-| Speed | Full | Gemma 4 about the same; Qwen3.6 0.85× decode on short prompts, 0.92× at 20k tokens |
+| What it writes | `experts.bin` (one page-aligned record per expert; plus `ple.bin` on Qwen4) and `core.safetensors` | Only `core.safetensors` and an index; experts (and Qwen4 PLE) stream from your checkpoint |
+| Extra disk | About the model's text size (~18–31 GB) | ~1.3–1.5 GB |
+| Speed | Full (Qwen4 cold PLE ~2.8 ms/tok) | Gemma 4 about the same; Qwen3.6 0.85× short / 0.92× at 20k; Qwen4 cold PLE ~8–11 ms/tok, ~0.1 ms/tok warm |
 | Your checkpoint | Can be deleted afterwards | Must stay where it is, unchanged (checked on each open) |
 
 `--side` (shared only) also copies the scales and biases, about 6% of the expert bytes, so each
