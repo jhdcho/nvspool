@@ -123,7 +123,7 @@ def sanitize_filename(name: str) -> str:
 def _extract_textutil(data: bytes, suffix: str) -> str:
     if not Path("/usr/bin/textutil").exists():
         raise ValueError(f"{suffix} extraction requires macOS /usr/bin/textutil")
-    with tempfile.TemporaryDirectory(prefix="solera-file-") as td:
+    with tempfile.TemporaryDirectory(prefix="nvspool-file-") as td:
         p = Path(td) / f"doc{suffix}"
         p.write_bytes(data)
         proc = subprocess.run(
@@ -158,7 +158,7 @@ def _extract_pdf(data: bytes) -> tuple[str, int | None]:
     # 2. Optional pdftotext CLI
     pdftotext = shutil.which("pdftotext")
     if pdftotext:
-        with tempfile.TemporaryDirectory(prefix="solera-pdf-") as td:
+        with tempfile.TemporaryDirectory(prefix="nvspool-pdf-") as td:
             p = Path(td) / "doc.pdf"
             p.write_bytes(data)
             proc = subprocess.run(
@@ -173,7 +173,7 @@ def _extract_pdf(data: bytes) -> tuple[str, int | None]:
 
     # 3. Built-in macOS PDFKit via JXA (zero third-party dependencies)
     if Path("/usr/bin/osascript").exists():
-        with tempfile.TemporaryDirectory(prefix="solera-pdf-") as td:
+        with tempfile.TemporaryDirectory(prefix="nvspool-pdf-") as td:
             p = Path(td) / "doc.pdf"
             p.write_bytes(data)
             proc = subprocess.run(

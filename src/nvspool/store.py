@@ -36,7 +36,7 @@ from pathlib import Path
 
 import numpy as np
 
-from solera.inspect import PAGE, inspect
+from nvspool.inspect import PAGE, inspect
 
 PACK_VERSION = 1
 F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
@@ -88,7 +88,7 @@ def _write_core(spec, src, out, log, started):
     manifest's "core" entry. (Moved out of `pack` unchanged, so `index` writes the same file.)"""
     headers = {}
     for f in sorted(src.glob("*.safetensors")):
-        from solera.inspect import read_header
+        from nvspool.inspect import read_header
         headers[f.name] = read_header(f)
     core = set(spec.core_keys)
     entries, offset = {}, 0
@@ -471,8 +471,8 @@ def verify(packed, n=40, seed=0, log=print):
     ple_ok = 0
     ple_checked = 0
     if ple_layers:
-        from solera.inspect import read_header
-        from solera.ple import PleStore
+        from nvspool.inspect import read_header
+        from nvspool.ple import PleStore
 
         ple_store = PleStore(packed, man, threads=1, cache_mb=0)
         hdr_cache = {}

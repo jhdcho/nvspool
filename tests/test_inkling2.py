@@ -29,12 +29,12 @@ import mlx.nn as nn
 if os.environ.get("PF_CPU"):
     mx.set_default_device(mx.cpu)
 
-from solera import adapters, chat, core, profile
-from solera.inspect import inspect as inspect_ckpt
-from solera.policy import Policy
-from solera.pooled import PooledSwitchGLU
-from solera.session import Session, _cache_arrays
-from solera.store import pack, verify
+from nvspool import adapters, chat, core, profile
+from nvspool.inspect import inspect as inspect_ckpt
+from nvspool.policy import Policy
+from nvspool.pooled import PooledSwitchGLU
+from nvspool.session import Session, _cache_arrays
+from nvspool.store import pack, verify
 
 
 # ----- Part A: standalone unit tests (always run) -----------------------------
@@ -101,7 +101,7 @@ fast_decode = true
         # Explicit --ram-gb always overrides host-RAM auto-selection
         assert profile.resolve("demo-loop", ram_gb=10, host_gb=16, profiles=prof_path).ram_gb == 10
     # Web UI defaults dropdown to server's active strategy (s.model)
-    from solera.webui import BASELINE_HTML
+    from nvspool.webui import BASELINE_HTML
     assert "cur || (s && s.model)" in BASELINE_HTML
 
 def test_preload_guard_and_slot_release():
@@ -550,7 +550,7 @@ def test_tiny_inkling2_end_to_end():
             # Layer-major prefill: on a tiny bf16 random model, 1-ULP float32 sum-order rounding
             # can occasionally flip a random router tie; test stock parity on seed=0 (no tie) AND
             # exact bit-identity across macro_chunk / overlap / prefetch / snapshot on seed=3.
-            from solera import layermajor as LM
+            from nvspool import layermajor as LM
             rng = np.random.default_rng(19)
             ids_lm = rng.integers(0, 256, 130).tolist()
 
@@ -746,7 +746,7 @@ def _fake_inkling_engine(reply):
 
 
 def test_inkling_tool_calls():
-    from solera.serve import _tool_calls
+    from nvspool.serve import _tool_calls
     assert chat.inkling_tool_parser('{"name":"read","args":{"path":"a.py"}}') == \
         {"name": "read", "arguments": {"path": "a.py"}}
     tools = [{"type": "function", "function": {"name": "execute_command", "parameters": {
@@ -786,9 +786,9 @@ def test_inkling_tool_calls():
 
 
 def test_inkling_template_history():
-    """The real Inkling chat template (if its tokenizer is under $SOLERA_HOME) renders an
+    """The real Inkling chat template (if its tokenizer is under $NVSPOOL_HOME) renders an
     OpenAI-style history with string arguments, as Cline sends it."""
-    from solera.profile import model_dir
+    from nvspool.profile import model_dir
     d = Path(model_dir("models/inkling2-mini"))
     if not (d / "chat_template.jinja").exists():
         return {"skipped": f"no Inkling tokenizer in {d}"}

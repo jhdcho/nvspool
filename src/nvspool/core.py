@@ -16,11 +16,11 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.utils import _get_classes, load_tokenizer
 
-from solera import adapters
-from solera.policy import Policy
-from solera.pooled import PooledSwitchGLU, make_pooled_block, make_split_hooks
-from solera.profile import expand_cap
-from solera.store import ExpertStore
+from nvspool import adapters
+from nvspool.policy import Policy
+from nvspool.pooled import PooledSwitchGLU, make_pooled_block, make_split_hooks
+from nvspool.profile import expand_cap
+from nvspool.store import ExpertStore
 
 
 def _alt_prefix(prefix):
@@ -152,7 +152,7 @@ class Runtime:
         self.blocks = {}
         self._split = {}
         if self.man.get("ple_layers"):
-            from solera.ple import DiskNGramEmbedding, PleStore
+            from nvspool.ple import DiskNGramEmbedding, PleStore
             self.ple_store = PleStore(self.root, self.man, threads=getattr(self, "_threads", 8))
             for pmeta in self.man["ple_layers"]:
                 parent_path, attr = pmeta["prefix"].rsplit(".", 1)
@@ -435,7 +435,7 @@ class Runtime:
         layer = block._pooled_layer
         kind, a, b, tm, t0 = self.route(block, layer, x)
         if kind == "sweep":
-            from solera.sweep import sweep_block
+            from nvspool.sweep import sweep_block
             return sweep_block(self, block, x, a, b)
         y = self._experts(layer, x, a)
         out = self.adapter.combine(block, x, y, b)
@@ -463,7 +463,7 @@ class Runtime:
         layer = experts._pooled_layer
         kind, a, b, tm, t0 = self._split.pop(layer)
         if kind == "sweep":
-            from solera.sweep import sweep_picks, sweep_sum
+            from nvspool.sweep import sweep_picks, sweep_sum
             if getattr(self, "stock_sweep", False):                           # b = the stock weights router_call gave
                 k = a.shape[-1]
                 y = sweep_picks(self, layer, x, a).reshape(*x.shape[:-1], k, x.shape[-1])

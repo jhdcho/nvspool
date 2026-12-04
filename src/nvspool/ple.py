@@ -6,7 +6,7 @@ Qwen4-35B-A3B stores 16 huge n-gram hash embedding tables (~10M rows x 128 dim e
 row cache cuts resident memory by ~11.5 GB while staying bit-identical to the resident
 table.
 
-Supports both Solera layouts:
+Supports both NVSpool layouts:
 - "packed" (`ple.bin`): each row stores its parts (weight, scales, biases) back to back
   so one row is one pread call (72 bytes at 4-bit g64 d=128).
 - "source" (indexed checkpoint): reads each part straight from the checkpoint's
@@ -22,7 +22,7 @@ import time
 
 import numpy as np
 
-from solera.store import NP_DTYPE, _open_nocache, _pread_full
+from nvspool.store import NP_DTYPE, _open_nocache, _pread_full
 
 
 def _keep_last(x, n, lengths):
@@ -38,8 +38,8 @@ def _keep_last(x, n, lengths):
 
 
 def _open_ple(path):
-    """Open a PLE backing file, honouring SOLERA_PLE_NOCACHE (default 1 = F_NOCACHE)."""
-    if os.environ.get("SOLERA_PLE_NOCACHE", "1") == "0":
+    """Open a PLE backing file, honouring NVSPOOL_PLE_NOCACHE (default 1 = F_NOCACHE)."""
+    if os.environ.get("NVSPOOL_PLE_NOCACHE", "1") == "0":
         return os.open(path, os.O_RDONLY)
     return _open_nocache(path)
 

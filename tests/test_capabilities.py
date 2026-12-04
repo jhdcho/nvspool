@@ -18,12 +18,12 @@ import mlx.core as mx
 if os.environ.get("PF_CPU"):
     mx.set_default_device(mx.cpu)
 
-from solera import files as files_mod
-from solera import web as web_mod
-from solera.chat import Engine, extract_reasoning_blocks
-from solera.profile import Profile
-from solera.serve import Worker, create_app
-from solera.webui import BASELINE_HTML
+from nvspool import files as files_mod
+from nvspool import web as web_mod
+from nvspool.chat import Engine, extract_reasoning_blocks
+from nvspool.profile import Profile
+from nvspool.serve import Worker, create_app
+from nvspool.webui import BASELINE_HTML
 
 
 class FakeReq:
@@ -38,7 +38,7 @@ class FakeReq:
         return self._disconnected
 
 
-def _minimal_pdf_bytes(text: str = "Hello Solera PDF") -> bytes:
+def _minimal_pdf_bytes(text: str = "Hello NVSpool PDF") -> bytes:
     """Construct a tiny, valid 1-page PDF in memory for offline PDF extractor testing."""
     esc = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
     stream = f"BT /F1 18 Tf 72 720 Td ({esc}) Tj ET\n".encode("ascii")
@@ -203,17 +203,17 @@ def _test_files():
 
     # PDF extraction (pypdf / pdftotext / macOS PDFKit)
     if Path("/usr/bin/osascript").exists():
-        pdf = _minimal_pdf_bytes("Hello Solera PDF")
+        pdf = _minimal_pdf_bytes("Hello NVSpool PDF")
         p = files_mod.extract_bytes("sample.pdf", pdf)
-        assert "Hello Solera PDF" in p["text"], p
+        assert "Hello NVSpool PDF" in p["text"], p
 
 
 def _test_web_and_server():
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
-        old_env = {k: os.environ.get(k) for k in ("SOLERA_HOME", "SOLERA_WEB_PROVIDER", "SOLERA_WEB_API_KEY", "SOLERA_SEARXNG_URL")}
-        os.environ["SOLERA_HOME"] = str(tmp / "solera-home")
-        for k in ("SOLERA_WEB_PROVIDER", "SOLERA_WEB_API_KEY", "SOLERA_SEARXNG_URL"):
+        old_env = {k: os.environ.get(k) for k in ("NVSPOOL_HOME", "NVSPOOL_WEB_PROVIDER", "NVSPOOL_WEB_API_KEY", "NVSPOOL_SEARXNG_URL")}
+        os.environ["NVSPOOL_HOME"] = str(tmp / "nvspool-home")
+        for k in ("NVSPOOL_WEB_PROVIDER", "NVSPOOL_WEB_API_KEY", "NVSPOOL_SEARXNG_URL"):
             os.environ.pop(k, None)
         try:
             # 1. Strictly OFF by default
@@ -368,8 +368,8 @@ def _test_web_and_server():
                 }).encode("utf-8")
                 fake_html = "<html><title>MLX on Apple Silicon</title><body><p>MLX runs natively on Apple Silicon unified memory with high bandwidth.</p></body></html>"
 
-                with mock.patch("solera.web.default_http_get", return_value=fake_brave_resp), \
-                     mock.patch("solera.web.default_fetch_url", return_value=("text/html", fake_html)):
+                with mock.patch("nvspool.web.default_http_get", return_value=fake_brave_resp), \
+                     mock.patch("nvspool.web.default_fetch_url", return_value=("text/html", fake_html)):
                     msg_with_file = '<file name="payroll.csv">\nTOP_SECRET_SALARY=999\n</file>\n\nWhat is MLX on Apple Silicon?'
                     async def _run_stream():
                         resp = await routes[("POST", "/v1/chat/completions")](FakeReq({
@@ -385,14 +385,14 @@ def _test_web_and_server():
                         return "".join(chunks)
 
                     sse = asyncio.run(_run_stream())
-                    assert '"solera_status"' in sse, sse
-                    assert '"solera_sources"' in sse and "example.org" in sse, sse
-                    assert '"solera_stats"' in sse and "320.5" in sse and "18.4" in sse, sse
+                    assert '"nvspool_status"' in sse, sse
+                    assert '"nvspool_sources"' in sse and "example.org" in sse, sse
+                    assert '"nvspool_stats"' in sse and "320.5" in sse and "18.4" in sse, sse
                     assert '"reasoning_content": "Checking the facts carefully."' in sse, sse
                     assert "MLX runs natively on Apple Silicon [1]." in sse, sse
                     assert "data: [DONE]" in sse, sse
 
-                    # Non-streaming web response returns solera_sources + solera_queries + solera_stats + reasoning_content
+                    # Non-streaming web response returns nvspool_sources + nvspool_queries + nvspool_stats + reasoning_content
                     ns = asyncio.run(routes[("POST", "/v1/chat/completions")](FakeReq({
                         "model": "qwen36-35b",
                         "messages": [{"role": "user", "content": "What is MLX on Apple Silicon?"}],
@@ -400,9 +400,9 @@ def _test_web_and_server():
                         "web": True,
                     })))
                     assert ns["choices"][0]["message"]["reasoning_content"] == "Checking the facts carefully."
-                    assert ns["solera_sources"][0]["url"] == "https://example.org/mlx"
-                    assert ns["solera_queries"] == ["mlx apple silicon release"]
-                    assert ns["solera_stats"]["prefill_tok_s"] == 320.5 and ns["solera_stats"]["decode_tok_s"] == 18.4
+                    assert ns["nvspool_sources"][0]["url"] == "https://example.org/mlx"
+                    assert ns["nvspool_queries"] == ["mlx apple silicon release"]
+                    assert ns["nvspool_stats"]["prefill_tok_s"] == 320.5 and ns["nvspool_stats"]["decode_tok_s"] == 18.4
             finally:
                 w.submit(None)
                 w.join(timeout=2)
@@ -415,9 +415,9 @@ def _test_web_and_server():
 
 
 def _test_context_length():
-    from solera import chat as chat_mod
-    from solera import serve as serve_mod
-    from solera.profile import resolve, validate_context
+    from nvspool import chat as chat_mod
+    from nvspool import serve as serve_mod
+    from nvspool.profile import resolve, validate_context
 
     # 1. Profile defaults (64K across all profiles) and --context override
     for name in ("qwen36-35b", "gemma4-26b", "glm47-flash"):
@@ -589,7 +589,7 @@ def _test_webui_invariants():
     assert "http://" not in BASELINE_HTML and "https://" not in BASELINE_HTML
     for needle in (
         "/v1/files/extract", "/v1/web/config", "reasoning_content",
-        "solera_status", "solera_sources", "solera_stats", "webDialog", "thinkBtn", "attachBtn",
+        "nvspool_status", "nvspool_sources", "nvspool_stats", "webDialog", "thinkBtn", "attachBtn",
         "thinkAutoScroll", "chatHistory", "localStorage", "historyList", "bar-right",
         "Prefill:", "Decode:", "contextPreset", "contextCustom",
     ):

@@ -1,4 +1,4 @@
-"""Offline CPU tests for `solera pull`, `storage` verification failure cleanup, `serve` limit
+"""Offline CPU tests for `nvspool pull`, `storage` verification failure cleanup, `serve` limit
 validation, prefix cache clearing on `exact`, and the baseline web UI at `GET /`.
 
     PF_CPU=1 python -m tests.test_pull_and_webui
@@ -18,12 +18,12 @@ import mlx.core as mx
 if os.environ.get("PF_CPU"):
     mx.set_default_device(mx.cpu)
 
-from solera import pull as pull_mod
-from solera import storage
-from solera.chat import Engine
-from solera.profile import Profile, resolve
-from solera.serve import create_app
-from solera.webui import BASELINE_HTML
+from nvspool import pull as pull_mod
+from nvspool import storage
+from nvspool.chat import Engine
+from nvspool.profile import Profile, resolve
+from nvspool.serve import create_app
+from nvspool.webui import BASELINE_HTML
 from tests.test_source_store import _checkpoint
 
 
@@ -43,8 +43,8 @@ def main():
 
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
-        old_home = os.environ.get("SOLERA_HOME")
-        os.environ["SOLERA_HOME"] = str(tmp / "solera-home")
+        old_home = os.environ.get("NVSPOOL_HOME")
+        os.environ["NVSPOOL_HOME"] = str(tmp / "nvspool-home")
         try:
             # 1. Build matching Gemma 4 4-bit fixture and verify identity + quantization checks.
             lm_parent = tmp / "lmstudio" / "mlx-community--gemma-4-26b-a4b-it-4bit"
@@ -169,7 +169,7 @@ def main():
 
             # 8. storage.ensure invalidates manifest.json when verification fails.
             bad_out = tmp / "bad-verify"
-            with mock.patch("solera.store.verify", return_value={"passed": False}):
+            with mock.patch("nvspool.store.verify", return_value={"passed": False}):
                 _fails_exit(
                     lambda: storage.ensure(
                         Profile(name="gemma4-26b", packed=str(bad_out)),
@@ -183,9 +183,9 @@ def main():
             assert storage.kind(bad_out) is None, "failed verification must invalidate manifest.json"
         finally:
             if old_home is None:
-                os.environ.pop("SOLERA_HOME", None)
+                os.environ.pop("NVSPOOL_HOME", None)
             else:
-                os.environ["SOLERA_HOME"] = old_home
+                os.environ["NVSPOOL_HOME"] = old_home
 
     # 9. Baseline web UI served at GET / is offline, IME-safe, and guards New-chat races.
     assert "http://" not in BASELINE_HTML and "https://" not in BASELINE_HTML
@@ -194,7 +194,7 @@ def main():
     assert "/v1/chat/completions" in BASELINE_HTML and "/v1/models" in BASELINE_HTML and "/stats" in BASELINE_HTML
     assert "/v1/models/load" in BASELINE_HTML and "/v1/models/unload" in BASELINE_HTML
     assert "optgroup" in BASELINE_HTML and "autoScroll" in BASELINE_HTML and "isNearBottom" in BASELINE_HTML
-    from solera.core import _alt_prefix, _resolve_compat
+    from nvspool.core import _alt_prefix, _resolve_compat
     assert _alt_prefix("language_model.model.layers.0.mlp") == "model.language_model.layers.0.mlp"
     assert _alt_prefix("model.language_model.layers.0.experts") == "language_model.model.layers.0.experts"
     assert _alt_prefix("language_model.lm_head") == "lm_head"
@@ -257,8 +257,8 @@ def main():
     assert cleared == [True], "switching from top4 to exact must clear prefix cache"
 
     # 12. storage.discover_stores + wrapper (lazy) mode + live model switching + unload-before-load.
-    from solera.chat import format_stats
-    from solera.serve import Worker
+    from nvspool.chat import format_stats
+    from nvspool.serve import Worker
     with tempfile.TemporaryDirectory() as d2:
         models_dir = Path(d2) / "packed"
         for mname in ("qwen36-35b", "gemma4-26b"):

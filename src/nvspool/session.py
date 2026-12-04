@@ -5,7 +5,7 @@
 
 The prompt minus its last token goes through the model in chunks of `chunk`
 tokens; each pooled MoE block sweeps the chunk exactly under the cap
-(src/solera/sweep.py). The last prompt token is stepped alone, as mlx-lm does,
+(src/nvspool/sweep.py). The last prompt token is stepped alone, as mlx-lm does,
 and then generation runs one token at a time under the decode strategy.
 
 Prefix reuse uses mlx-lm's own LRUPromptCache. After a request, the context

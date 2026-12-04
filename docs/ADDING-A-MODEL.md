@@ -29,7 +29,7 @@ any code:
 
 - **The experts are an mlx-lm `SwitchGLU`** (separate `gate_proj`, `up_proj`, `down_proj`) **or a
   fused interleaved `gate_up_proj` + `down_proj` container** (as in Inkling 2 `Experts`, where
-  `gate = out[..., 0::2]` and `up = out[..., 1::2]`). `PooledSwitchGLU` (`src/solera/pooled.py`)
+  `gate = out[..., 0::2]` and `up = out[..., 1::2]`). `PooledSwitchGLU` (`src/nvspool/pooled.py`)
   handles both.
   - A different expert container needs a new pooled class. That is a bigger job: start a
     discussion first.
@@ -53,16 +53,16 @@ Write down from `config.json`:
 - any multimodal towers;
 - any multi-token-prediction (MTP) layers.
 
-## 3. Level 1: `src/solera/inspect.py` and packing
+## 3. Level 1: `src/nvspool/inspect.py` and packing
 
 `inspect` reads safetensors headers only (no weights) and splits every tensor into *core*
 (loaded into memory) or *routed* (packed into `experts.bin`). Run it first:
 
 ```bash
-python -m solera inspect <checkpoint-dir>
+python -m nvspool inspect <checkpoint-dir>
 ```
 
-Things you may need to change in `src/solera/inspect.py`:
+Things you may need to change in `src/nvspool/inspect.py`:
 
 | Symptom | Where | Change |
 |---|---|---|
@@ -77,18 +77,18 @@ Things you may need to change in `src/solera/inspect.py`:
 Then pack and verify:
 
 ```bash
-python -m solera pack <checkpoint-dir> <packed-dir>     # verifies at the end
-python -m solera verify <packed-dir>                    # re-check later
+python -m nvspool pack <checkpoint-dir> <packed-dir>     # verifies at the end
+python -m nvspool verify <packed-dir>                    # re-check later
 ```
 
 `verify` compares randomly chosen expert records byte for byte against the source
 checkpoint. A pack that fails `verify` must not be used.
 
-The fit report that `inspect` prints (`fit_report` in `src/solera/inspect.py`) estimates memory with a default KV size per token.
+The fit report that `inspect` prints (`fit_report` in `src/nvspool/inspect.py`) estimates memory with a default KV size per token.
 If the model's attention differs (sliding window, MLA, fewer KV heads), treat its pool caps as
 rough. Measure instead (section 7).
 
-## 4. Level 2: a router adapter (`src/solera/adapters.py`)
+## 4. Level 2: a router adapter (`src/nvspool/adapters.py`)
 
 An adapter restates the model's router so the runtime can:
 - see the scores before experts are chosen;
@@ -135,18 +135,18 @@ the MoE block's `__call__` with `Runtime.block_call`, which calls:
 - `combine()`.
 
 **Router as a sibling module (`split = True`,** as in Gemma 4: `layers.N.router` next to
-`layers.N.experts`): `make_split_hooks` in `src/solera/pooled.py` hooks both modules.
+`layers.N.experts`): `make_split_hooks` in `src/nvspool/pooled.py` hooks both modules.
 - `Runtime.router_call` decides and stores the decision in `Runtime._split[layer]`.
 - `Runtime.experts_call` then uses it.
-- The router path is derived in `Runtime._build` (`src/solera/core.py`) as
+- The router path is derived in `Runtime._build` (`src/nvspool/core.py`) as
   `<experts prefix minus last part>.router`. If your model names it differently, change that
   line.
 
 **Strategy names.** `topN` reads the router's top N picks: `top4` is 4 picks, `top2` is 2. Offer
 only tags that differ from `exact` and from each other: on a model with 4 picks per token, `top4`
-equals `exact`, so offer `top2`. The list is `STRATEGIES` in `src/solera/profile.py`.
+equals `exact`, so offer `top2`. The list is `STRATEGIES` in `src/nvspool/profile.py`.
 
-## 5. A profile (`src/solera/profiles.toml`)
+## 5. A profile (`src/nvspool/profiles.toml`)
 
 Add a section named after the model. Copy an existing family's section and change these keys:
 
@@ -160,8 +160,8 @@ Add a section named after the model. Copy an existing family's section and chang
 | `path`, `fast_decode` | the pooled kernel path; `C` with `fast_decode = true` is the tested default |
 
 The runtime builds caches with mlx-lm's `make_prompt_cache(model)`, so models without a
-`make_cache` method work. If the model needs a special cache, check `src/solera/session.py` and
-`src/solera/drive.py`.
+`make_cache` method work. If the model needs a special cache, check `src/nvspool/session.py` and
+`src/nvspool/drive.py`.
 
 ## 6. Tests on tiny models (`tests/`)
 
@@ -202,7 +202,7 @@ listed as supported, measure on the real checkpoint:
 2. **Exact equals resident.** On a fixed set of prompts, greedy decoding, the `exact` strategy
    must give the same text as the stock model fully in memory:
 
-   Run the prompts through Solera (`solera run <profile>:exact`, or `solera.chat.Engine` from
+   Run the prompts through NVSpool (`nvspool run <profile>:exact`, or `nvspool.chat.Engine` from
    a script) and through stock mlx-lm (`mlx_lm.generate` on the checkpoint), both greedy, with
    the same chat template and token limit, and compare the replies.
 
@@ -226,16 +226,16 @@ listed as supported, measure on the real checkpoint:
 
 | File | What lives there |
 |---|---|
-| `src/solera/inspect.py` | config keys, routed-tensor regex, skip lists, `model_type` → adapter map |
-| `src/solera/store.py` | pack / verify (normally no change) |
-| `src/solera/adapters.py` | router adapters, `ADAPTERS` registry |
-| `src/solera/core.py` | `Runtime`: `route`, `block_call`, `router_call` / `experts_call`, `_build` (hook installation, sibling-router path) |
-| `src/solera/pooled.py` | pooled `SwitchGLU`, `make_pooled_block`, `make_split_hooks` |
-| `src/solera/sweep.py` | prompt (prefill) chunks: runs every wanted expert, shared by all families |
-| `src/solera/profile.py` | `STRATEGIES`, profile fields, tier resolution |
-| `src/solera/profiles.toml` | one section per model |
-| `src/solera/layermajor.py` | layer-major prefill, Qwen only for now |
-| `src/solera/session.py`, `src/solera/drive.py` | cache creation, generation loop |
+| `src/nvspool/inspect.py` | config keys, routed-tensor regex, skip lists, `model_type` → adapter map |
+| `src/nvspool/store.py` | pack / verify (normally no change) |
+| `src/nvspool/adapters.py` | router adapters, `ADAPTERS` registry |
+| `src/nvspool/core.py` | `Runtime`: `route`, `block_call`, `router_call` / `experts_call`, `_build` (hook installation, sibling-router path) |
+| `src/nvspool/pooled.py` | pooled `SwitchGLU`, `make_pooled_block`, `make_split_hooks` |
+| `src/nvspool/sweep.py` | prompt (prefill) chunks: runs every wanted expert, shared by all families |
+| `src/nvspool/profile.py` | `STRATEGIES`, profile fields, tier resolution |
+| `src/nvspool/profiles.toml` | one section per model |
+| `src/nvspool/layermajor.py` | layer-major prefill, Qwen only for now |
+| `src/nvspool/session.py`, `src/nvspool/drive.py` | cache creation, generation loop |
 | `tests/test_families.py` | tiny-model tests per family |
 
 ## 9. Checklist for a pull request

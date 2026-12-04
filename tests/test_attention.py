@@ -1,4 +1,4 @@
-"""Bounded prefill attention (src/solera/attention.py) against stock.
+"""Bounded prefill attention (src/nvspool/attention.py) against stock.
 
     python -m tests.test_attention
 
@@ -19,7 +19,7 @@ except ImportError:
     from mlx_lm.models.base import create_attention_mask
 from mlx_lm.models.cache import KVCache
 
-from solera import attention as A
+from nvspool import attention as A
 
 H, KV, D = 16, 2, 256
 

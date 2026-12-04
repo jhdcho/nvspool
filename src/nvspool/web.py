@@ -1,8 +1,8 @@
 """Opt-in BYO Web Search & "Few Fat Turns" research pipeline (100% Python stdlib).
 
 Strictly OFF by default: zero outbound network calls happen unless the user explicitly configures
-a search provider via environment variables (`SOLERA_WEB_PROVIDER`, `SOLERA_WEB_API_KEY`,
-`SOLERA_SEARXNG_URL`) or `$SOLERA_HOME/web.toml` (created via `POST /v1/web/config` with `0o600`
+a search provider via environment variables (`NVSPOOL_WEB_PROVIDER`, `NVSPOOL_WEB_API_KEY`,
+`NVSPOOL_SEARXNG_URL`) or `$NVSPOOL_HOME/web.toml` (created via `POST /v1/web/config` with `0o600`
 permissions) AND passes `"web": true` on a chat request.
 
 Supported providers:
@@ -39,10 +39,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from solera.files import extract_readable_html
-from solera.profile import home
+from nvspool.files import extract_readable_html
+from nvspool.profile import home
 
-USER_AGENT = "Solera/0.1 (+https://github.com/jhdcho/solera-llm)"
+USER_AGENT = "NVSpool/0.1 (+https://github.com/jhdcho/nvspool)"
 PROVIDERS = ("brave", "tavily", "exa", "searxng", "open")
 KEY_PROVIDERS = frozenset({"brave", "tavily", "exa"})
 
@@ -199,15 +199,15 @@ def _read_file_config() -> WebConfig:
 
 
 def load_config() -> WebConfig:
-    """Load web search config from env vars or `$SOLERA_HOME/web.toml`. Off by default."""
-    env_prov = os.environ.get("SOLERA_WEB_PROVIDER", "").strip().lower()
+    """Load web search config from env vars or `$NVSPOOL_HOME/web.toml`. Off by default."""
+    env_prov = os.environ.get("NVSPOOL_WEB_PROVIDER", "").strip().lower()
     if env_prov:
         if env_prov not in PROVIDERS:
             return WebConfig()
         return WebConfig(
             provider=env_prov,
-            api_key=os.environ.get("SOLERA_WEB_API_KEY", "").strip(),
-            searxng_url=os.environ.get("SOLERA_SEARXNG_URL", "").strip(),
+            api_key=os.environ.get("NVSPOOL_WEB_API_KEY", "").strip(),
+            searxng_url=os.environ.get("NVSPOOL_SEARXNG_URL", "").strip(),
             source="env",
         )
     return _read_file_config()
@@ -226,7 +226,7 @@ def _toml_str(s: str) -> str:
 
 
 def save_config(provider: str | None, api_key: str | None = None, searxng_url: str | None = None) -> WebConfig:
-    """Save (or clear) local `$SOLERA_HOME/web.toml` with strict `0o600` permissions."""
+    """Save (or clear) local `$NVSPOOL_HOME/web.toml` with strict `0o600` permissions."""
     prov = str(provider or "").strip().lower()
     p = config_path()
     if not prov or prov in ("none", "off", "disabled"):
@@ -498,7 +498,7 @@ def search_query(
 ) -> list[SearchHit]:
     """Execute one search query via the user's configured provider."""
     if not config.configured:
-        raise ValueError("web search is not configured; set SOLERA_WEB_PROVIDER or configure it in Web Setup")
+        raise ValueError("web search is not configured; set NVSPOOL_WEB_PROVIDER or configure it in Web Setup")
     get_fn = http_get or default_http_get
     post_fn = http_post or default_http_post
     p = config.provider
@@ -808,7 +808,7 @@ class WebResearchPipeline:
         stop: Callable[[], bool] | None = None,
     ) -> WebResearchResult:
         if not config.configured:
-            raise ValueError("web search is not configured; set SOLERA_WEB_PROVIDER or configure it in Web Setup")
+            raise ValueError("web search is not configured; set NVSPOOL_WEB_PROVIDER or configure it in Web Setup")
         cancelled = stop or (lambda: False)
         opts = ResearchOptions.for_mode(mode)
         emit_status = on_status or (lambda _d: None)

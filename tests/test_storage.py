@@ -1,4 +1,4 @@
-"""solera.storage.ensure: the --storage / --from choices of `run` and `serve`, on a tiny Gemma checkpoint.
+"""nvspool.storage.ensure: the --storage / --from choices of `run` and `serve`, on a tiny Gemma checkpoint.
 
     python -m tests.test_storage        # PF_CPU=1 to keep it off the GPU
 Writes nothing outside a temporary directory.
@@ -13,8 +13,8 @@ import mlx.core as mx
 if os.environ.get("PF_CPU"):
     mx.set_default_device(mx.cpu)
 
-from solera import storage
-from solera.profile import Profile
+from nvspool import storage
+from nvspool.profile import Profile
 from tests.test_source_store import _checkpoint
 
 
@@ -49,7 +49,7 @@ def main():
         fa = storage.ensure(p, "fast", src=ck, log=q)
         assert fa == p.packed and storage.kind(fa) == "fast"
         assert storage.ensure(p, "fast", log=q) == fa
-        # --from a copy Solera made: used as it is, whatever --storage says
+        # --from a copy NVSpool made: used as it is, whatever --storage says
         assert storage.ensure(p, "fast", src=sh, log=q) == str(sh)
         assert storage.ensure(p, "shared", src=fa, log=q) == str(fa)
         # never overwrite: a directory holding something else

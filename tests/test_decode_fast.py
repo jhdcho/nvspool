@@ -21,11 +21,11 @@ from pathlib import Path
 import numpy as np
 import mlx.core as mx
 
-from solera.profile import model_dir
-from solera.session import Session
+from nvspool.profile import model_dir
+from nvspool.session import Session
 from tests.test_sweep import TestRuntime, tiny_model
 
-PACKED = Path(model_dir("models/qwen36-35b"))   # the real model under $SOLERA_HOME; parts that need it skip without it
+PACKED = Path(model_dir("models/qwen36-35b"))   # the real model under $NVSPOOL_HOME; parts that need it skip without it
 CAP, NEW = 12, 24
 
 
@@ -118,7 +118,7 @@ def test_inplace_write():
 def test_fetch_lazy():
     if not (PACKED / "manifest.json").exists():
         return "skipped: no packed model"
-    from solera.store import ExpertStore
+    from nvspool.store import ExpertStore
     st = ExpertStore(PACKED, threads=4)
     try:
         layer, ids = 7, [3, 4, 200]
