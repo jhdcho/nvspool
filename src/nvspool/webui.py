@@ -81,6 +81,15 @@ BASELINE_HTML = """<!doctype html>
   }
   .history-item:hover .history-del, .history-item.active .history-del { opacity: 0.8; }
   .history-del:hover { opacity: 1; background: var(--bg); color: var(--danger); }
+  .history-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .history-live-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex-shrink: 0;
+    animation: nvspoolPulse 1.2s ease-in-out infinite;
+  }
+  @keyframes nvspoolPulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.8); }
+  }
   .sidebar-bottom {
     padding: 10px 12px; border-top: 1px solid var(--border);
   }
@@ -441,12 +450,11 @@ let activeChatId = null;
 let messages = [];      // LLM payload messages ({role, content})
 let entries = [];       // Rich UI timeline entries (user/assistant/notice)
 let attachedFiles = [];
-let controller = null;
+const activeStreams = new Map(); // chatId -> { chatId, ctrl, statusText, replyText, reasoningText, sources, stats, ui }
 let switching = false;
 let loadedModelName = null;
 let activeContext = null;
 let canSwitch = false;
-let chatEpoch = 0;
 let autoScroll = true;
 let thinkEnabled = false;
 let webEnabled = false;
@@ -582,15 +590,25 @@ function renderHistoryList() {
     row.className = "history-item" + (item.id === activeChatId ? " active" : "");
     const meta = document.createElement("div");
     meta.className = "history-meta";
+    const titleRow = document.createElement("div");
+    titleRow.className = "history-title-row";
+    const isLive = activeStreams.has(item.id);
+    if (isLive) {
+      const dot = document.createElement("span");
+      dot.className = "history-live-dot";
+      dot.title = "Streaming in background";
+      titleRow.appendChild(dot);
+    }
     const title = document.createElement("div");
     title.className = "history-title";
     title.textContent = item.title || "Untitled chat";
+    titleRow.appendChild(title);
     const sub = document.createElement("div");
     sub.className = "history-sub";
     const mPart = item.model ? baseName(item.model) : "";
-    const tPart = fmtTime(item.updatedAt);
+    const tPart = isLive ? "streaming…" : fmtTime(item.updatedAt);
     sub.textContent = [mPart, tPart].filter(Boolean).join(" · ");
-    meta.appendChild(title);
+    meta.appendChild(titleRow);
     meta.appendChild(sub);
 
     const del = document.createElement("button");
@@ -600,10 +618,18 @@ function renderHistoryList() {
     del.textContent = "×";
     del.onclick = (e) => {
       e.stopPropagation();
+      const live = activeStreams.get(item.id);
+      if (live) {
+        live.ui = null;
+        live.ctrl.abort();
+        activeStreams.delete(item.id);
+      }
       chatHistory = chatHistory.filter(c => c.id !== item.id);
       persistHistory();
       if (item.id === activeChatId) {
         resetConversation();
+        updateControls();
+      } else {
         updateControls();
       }
       renderHistoryList();
@@ -670,12 +696,14 @@ function renderSourcesInto(container, sources) {
   container.hidden = container.children.length === 0;
 }
 
+function detachVisibleStream() {
+  for (const st of activeStreams.values()) st.ui = null;
+}
+
 function openChatById(id) {
   const rec = chatHistory.find(c => c.id === id);
   if (!rec) return;
-  chatEpoch += 1;
-  if (controller) controller.abort();
-  controller = null;
+  detachVisibleStream();
   activeChatId = rec.id;
   messages = (rec.messages || []).slice();
   entries = (rec.entries || []).slice();
@@ -683,7 +711,8 @@ function openChatById(id) {
   renderFileChips();
   chat.innerHTML = "";
   chat.appendChild(empty);
-  empty.hidden = entries.length > 0;
+  const live = activeStreams.get(rec.id) || null;
+  empty.hidden = entries.length > 0 || Boolean(live);
   for (const ent of entries) {
     if (ent.kind === "notice") {
       appendBubble("notice", ent.text, false);
@@ -703,6 +732,24 @@ function openChatById(id) {
       renderTurnStatsInto(ui.statsEl, ent.stats || null);
     }
   }
+  if (live) {
+    const ui = createAssistantBubble(false);
+    if (live.statusText && !live.replyText && !live.reasoningText) {
+      ui.statusEl.hidden = false;
+      ui.statusEl.textContent = live.statusText;
+    } else {
+      ui.statusEl.hidden = true;
+    }
+    if (live.reasoningText) {
+      ui.thinkDetails.hidden = false;
+      ui.thinkSummary.textContent = live.replyText ? "Thought" : "Thinking…";
+      ui.thinkBody.textContent = live.reasoningText;
+    }
+    ui.bodyEl.textContent = live.replyText || "";
+    renderSourcesInto(ui.sourcesEl, live.sources || []);
+    renderTurnStatsInto(ui.statsEl, live.stats || null);
+    live.ui = ui;
+  }
   autoScroll = true;
   scrollToBottom(true);
   renderHistoryList();
@@ -710,9 +757,8 @@ function openChatById(id) {
 }
 
 function resetConversation() {
-  chatEpoch += 1;
-  if (controller) controller.abort();
-  controller = null;
+  // Keep any running chats streaming in the background; just open a fresh compose view.
+  detachVisibleStream();
   activeChatId = null;
   messages = [];
   entries = [];
@@ -746,11 +792,12 @@ function renderFileChips() {
 }
 
 function updateControls() {
-  const streaming = Boolean(controller);
+  const streaming = Boolean(activeChatId && activeStreams.has(activeChatId));
+  const anyStreaming = activeStreams.size > 0;
   const busy = switching || streaming;
   const ready = Boolean(modelSel.value) && !busy;
-  modelSel.disabled = busy;
-  unloadBtn.disabled = busy;
+  modelSel.disabled = switching || anyStreaming;
+  unloadBtn.disabled = switching || anyStreaming;
   unloadBtn.hidden = !(canSwitch && loadedModelName);
   attachBtn.disabled = busy;
 
@@ -874,9 +921,20 @@ async function refreshMeta() {
       if (typeof s.context === "number" && s.context > 0 && s.model) {
         parts.push((s.context >= 1024 ? Math.round(s.context / 1024) + "K" : s.context) + " ctx");
       }
-      const dec = (s.last_request && typeof s.last_request.decode_tok_s === "number") ? s.last_request.decode_tok_s : s.decode_tok_s;
-      if (typeof dec === "number" && dec > 0 && s.model) parts.push(dec.toFixed(1) + " tok/s");
-      if (s.busy && !s.loading) parts.push("busy");
+      const dec = (s.active_batch > 1 && typeof s.batch_agg_tok_s === "number" && s.batch_agg_tok_s > 0)
+        ? s.batch_agg_tok_s
+        : ((s.last_request && typeof s.last_request.decode_tok_s === "number") ? s.last_request.decode_tok_s : s.decode_tok_s);
+      if (typeof dec === "number" && dec > 0 && s.model) {
+        parts.push(dec.toFixed(1) + (s.active_batch > 1 ? " agg tok/s" : " tok/s"));
+      }
+      if (typeof s.active_batch === "number" && s.active_batch > 1) {
+        parts.push("batch " + s.active_batch + "/" + (s.max_batch || s.active_batch));
+      } else if (s.busy && !s.loading) {
+        parts.push("busy");
+      }
+      if (typeof s.queued === "number" && s.queued > 0) {
+        parts.push(s.queued + " queued");
+      }
       statsEl.textContent = parts.length ? parts.join(" · ") : "Ready · 127.0.0.1";
     }
     updateControls();
@@ -1143,7 +1201,7 @@ document.getElementById("webSave").onclick = async () => {
 
 modelSel.addEventListener("change", async () => {
   const chosen = modelSel.value;
-  if (!chosen || switching || controller) return;
+  if (!chosen || switching || activeStreams.size > 0) return;
   const nextBase = baseName(chosen);
   const changingModel = nextBase !== loadedModelName;
   switching = true;
@@ -1177,7 +1235,7 @@ modelSel.addEventListener("change", async () => {
 });
 
 unloadBtn.addEventListener("click", async () => {
-  if (switching || controller || !loadedModelName) return;
+  if (switching || activeStreams.size > 0 || !loadedModelName) return;
   switching = true;
   statsEl.textContent = "Unloading " + loadedModelName + "…";
   updateControls();
@@ -1199,27 +1257,29 @@ unloadBtn.addEventListener("click", async () => {
 });
 
 actionBtn.addEventListener("click", () => {
-  if (controller) controller.abort();
+  const live = activeChatId ? activeStreams.get(activeChatId) : null;
+  if (live) live.ctrl.abort();
 });
 
 input.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault();
-    if (!controller) form.requestSubmit();
+    const curStreaming = Boolean(activeChatId && activeStreams.has(activeChatId));
+    if (!curStreaming) form.requestSubmit();
   }
 });
 
 form.addEventListener("submit", async (e) => {
   e.preventDefault();
   const text = input.value.trim();
-  if ((!text && !attachedFiles.length) || controller || switching || !modelSel.value) return;
+  const curStreaming = Boolean(activeChatId && activeStreams.has(activeChatId));
+  if ((!text && !attachedFiles.length) || curStreaming || switching || !modelSel.value) return;
   const filesForTurn = attachedFiles.slice();
   const fileMeta = filesForTurn.map(f => ({ name: f.name, approx_tokens: f.approx_tokens }));
   attachedFiles = [];
   renderFileChips();
   input.value = "";
   autoResizeInput();
-  const epoch = chatEpoch;
   autoScroll = true;
 
   let promptContent = text;
@@ -1233,18 +1293,51 @@ form.addEventListener("submit", async (e) => {
   appendBubble("user", displayUserText, true, fileMeta);
   saveActiveChat(displayUserText);
 
+  const targetChatId = activeChatId;
+  const payloadMessages = messages.slice();
   const ui = createAssistantBubble(true);
-  let replyText = "";
-  let reasoningText = "";
-  let turnSources = [];
-  let turnStats = null;
   const ctrl = new AbortController();
-  controller = ctrl;
+  const st = {
+    chatId: targetChatId,
+    ctrl,
+    statusText: "",
+    replyText: "",
+    reasoningText: "",
+    sources: [],
+    stats: null,
+    ui,
+  };
+  activeStreams.set(targetChatId, st);
+  renderHistoryList();
   updateControls();
+
+  const isVisible = () => activeChatId === targetChatId && Boolean(st.ui);
+  const commitAssistantTurn = () => {
+    const asstMsg = { role: "assistant", content: st.replyText };
+    const asstEnt = {
+      kind: "assistant",
+      content: st.replyText,
+      reasoning: st.reasoningText,
+      sources: st.sources,
+      stats: st.stats,
+    };
+    const rec = chatHistory.find(c => c.id === targetChatId);
+    if (rec) {
+      rec.messages = (rec.messages || []).concat([asstMsg]);
+      rec.entries = (rec.entries || []).concat([asstEnt]);
+      rec.updatedAt = Date.now();
+      persistHistory();
+    }
+    if (activeChatId === targetChatId) {
+      messages.push(asstMsg);
+      entries.push(asstEnt);
+    }
+  };
+
   try {
     const payload = {
       model: modelSel.value || undefined,
-      messages,
+      messages: payloadMessages,
       stream: true,
       thinking: thinkEnabled,
     };
@@ -1268,7 +1361,7 @@ form.addEventListener("submit", async (e) => {
     let buf = "";
     while (true) {
       const { value, done } = await reader.read();
-      if (done || epoch !== chatEpoch) break;
+      if (done) break;
       buf += dec.decode(value, { stream: true });
       const lines = buf.split("\\n");
       buf = lines.pop() || "";
@@ -1278,68 +1371,78 @@ form.addEventListener("submit", async (e) => {
         if (raw === "[DONE]") continue;
         const obj = JSON.parse(raw);
         if (obj.error) throw new Error(obj.error.message || "server error");
-        if (obj.nvspool_status && epoch === chatEpoch) {
-          ui.statusEl.hidden = false;
-          ui.statusEl.textContent = obj.nvspool_status.detail || obj.nvspool_status.stage || "";
-          scrollToBottom();
+        if (obj.nvspool_status) {
+          st.statusText = obj.nvspool_status.detail || obj.nvspool_status.stage || "";
+          if (isVisible()) {
+            st.ui.statusEl.hidden = false;
+            st.ui.statusEl.textContent = st.statusText;
+            scrollToBottom();
+          }
         }
-        if (Array.isArray(obj.nvspool_sources) && obj.nvspool_sources.length && epoch === chatEpoch) {
-          turnSources = obj.nvspool_sources;
-          renderSourcesInto(ui.sourcesEl, turnSources);
-          scrollToBottom();
+        if (Array.isArray(obj.nvspool_sources) && obj.nvspool_sources.length) {
+          st.sources = obj.nvspool_sources;
+          if (isVisible()) {
+            renderSourcesInto(st.ui.sourcesEl, st.sources);
+            scrollToBottom();
+          }
         }
-        if (obj.nvspool_stats && epoch === chatEpoch) {
-          turnStats = obj.nvspool_stats;
-          renderTurnStatsInto(ui.statsEl, turnStats);
-          scrollToBottom();
+        if (obj.nvspool_stats) {
+          st.stats = obj.nvspool_stats;
+          if (isVisible()) {
+            renderTurnStatsInto(st.ui.statsEl, st.stats);
+            scrollToBottom();
+          }
         }
         const d = obj.choices?.[0]?.delta;
-        if (d && d.reasoning_content && epoch === chatEpoch) {
-          reasoningText += d.reasoning_content;
-          ui.thinkDetails.hidden = false;
-          ui.thinkBody.textContent = reasoningText;
-          if (ui.thinkDetails.open && ui.thinkAutoScroll) {
-            ui.thinkBody.scrollTop = ui.thinkBody.scrollHeight;
+        if (d && d.reasoning_content) {
+          const hadAny = Boolean(st.reasoningText || st.replyText);
+          st.reasoningText += d.reasoning_content;
+          if (isVisible()) {
+            if (!hadAny) st.ui.statusEl.hidden = true;
+            st.ui.thinkDetails.hidden = false;
+            st.ui.thinkBody.textContent = st.reasoningText;
+            if (st.ui.thinkDetails.open && st.ui.thinkAutoScroll) {
+              st.ui.thinkBody.scrollTop = st.ui.thinkBody.scrollHeight;
+            }
+            if (!st.replyText) st.ui.bodyEl.textContent = "";
+            scrollToBottom();
           }
-          if (!replyText) ui.bodyEl.textContent = "";
-          scrollToBottom();
         }
-        if (d && d.content && epoch === chatEpoch) {
-          if (!replyText && reasoningText) {
-            ui.thinkSummary.textContent = "Thought";
+        if (d && d.content) {
+          const firstReply = !st.replyText;
+          st.replyText += d.content;
+          if (isVisible()) {
+            if (firstReply && st.reasoningText) st.ui.thinkSummary.textContent = "Thought";
+            if (firstReply) st.ui.statusEl.hidden = true;
+            st.ui.bodyEl.textContent = st.replyText;
+            scrollToBottom();
           }
-          if (!replyText) ui.statusEl.hidden = true;
-          replyText += d.content;
-          ui.bodyEl.textContent = replyText;
-          scrollToBottom();
         }
       }
     }
-    if (epoch === chatEpoch) {
-      if (reasoningText) ui.thinkSummary.textContent = "Thought";
-      ui.statusEl.hidden = true;
-      if (!replyText && !reasoningText) ui.bodyEl.textContent = "";
-      messages.push({ role: "assistant", content: replyText });
-      entries.push({ kind: "assistant", content: replyText, reasoning: reasoningText, sources: turnSources, stats: turnStats });
-      saveActiveChat();
+    if (isVisible()) {
+      if (st.reasoningText) st.ui.thinkSummary.textContent = "Thought";
+      st.ui.statusEl.hidden = true;
+      if (!st.replyText && !st.reasoningText) st.ui.bodyEl.textContent = "";
     }
+    commitAssistantTurn();
   } catch (err) {
-    if (epoch !== chatEpoch) return;
     if (err.name !== "AbortError") {
-      ui.el.className = "msg error";
-      ui.el.textContent = String(err.message || err);
-    } else if (replyText || reasoningText) {
-      if (reasoningText) ui.thinkSummary.textContent = "Thought";
-      messages.push({ role: "assistant", content: replyText });
-      entries.push({ kind: "assistant", content: replyText, reasoning: reasoningText, sources: turnSources, stats: turnStats });
-      saveActiveChat();
+      if (isVisible()) {
+        st.ui.el.className = "msg error";
+        st.ui.el.textContent = String(err.message || err);
+      }
+    } else if (st.replyText || st.reasoningText) {
+      if (isVisible() && st.reasoningText) st.ui.thinkSummary.textContent = "Thought";
+      commitAssistantTurn();
+    } else if (isVisible()) {
+      st.ui.statusEl.hidden = true;
     }
   } finally {
-    if (epoch === chatEpoch) {
-      controller = null;
-      updateControls();
-      refreshMeta();
-    }
+    if (activeStreams.get(targetChatId) === st) activeStreams.delete(targetChatId);
+    renderHistoryList();
+    updateControls();
+    refreshMeta();
   }
 });
 
@@ -1347,7 +1450,7 @@ loadHistoryFromStorage();
 renderHistoryList();
 refreshMeta();
 refreshWebConfig();
-setInterval(refreshMeta, 5000);
+setInterval(() => { refreshMeta(); }, 1500);
 </script>
 </body>
 </html>

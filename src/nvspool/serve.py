@@ -19,13 +19,17 @@ Endpoints:
   GET  /stats                 (live RAM, tok/s, active/loading model, available models)
   GET  /                      (100%-offline baseline web chat UI)
 
-One model in RAM, one request at a time (batch size 1): a single worker thread owns all MLX
-state. Switching models strictly unloads the previous model (closing ExpertStore and releasing
-path-C slot tensors) before loading the next one.
+One model in RAM, up to `--max-batch` concurrent decode requests (default 4; `exact`
+auto-capped at 2; pass `--max-batch 1` for single-request mode): a single worker thread
+owns all MLX state, prefilling arrivals one at a time via LayerMajorSession and batching
+active decode streams. Switching models or strategies drains the active batch and strictly
+unloads the previous model (closing ExpertStore and releasing path-C slot tensors) before
+loading the next one.
 """
 
 import argparse
 import asyncio
+import collections
 import gc
 import json
 import queue
@@ -36,6 +40,57 @@ import uuid
 from pathlib import Path
 
 DONE = object()
+
+
+class _JobQueue:
+    """Thread-safe FIFO queue supporting blocking get() and non-blocking peek()/pop_nowait()."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._dq = collections.deque()
+
+    def put(self, item):
+        with self._cond:
+            self._dq.append(item)
+            self._cond.notify()
+
+    def get(self):
+        with self._cond:
+            while not self._dq:
+                self._cond.wait()
+            return self._dq.popleft()
+
+    def peek(self):
+        with self._lock:
+            return self._dq[0] if self._dq else None
+
+    def pop_nowait(self):
+        with self._lock:
+            return self._dq.popleft() if self._dq else None
+
+    def snapshot_prefix(self, is_compatible):
+        """Return contiguous compatible jobs at the head of the queue (stopping at the first barrier)."""
+        with self._lock:
+            out = []
+            for j in self._dq:
+                if not is_compatible(j):
+                    break
+                out.append(j)
+            return out
+
+    def remove_job(self, target):
+        """Remove a specific job object if still present; returns True if removed."""
+        with self._lock:
+            for i, j in enumerate(self._dq):
+                if j is target:
+                    del self._dq[i]
+                    return True
+            return False
+
+    def qsize(self):
+        with self._lock:
+            return len(self._dq)
 
 
 class Job:
@@ -81,13 +136,21 @@ def _apply_context(eng, ctx):
 class Worker(threading.Thread):
     """Owns the engine. All MLX work (loading, unloading, inference) happens only on this thread."""
 
-    def __init__(self, make_engine=None, catalog=None, open_model=None, default_context=None):
+    def __init__(self, make_engine=None, catalog=None, open_model=None, default_context=None,
+                 max_batch=4, kv_budget_mb=2048.0, max_pad_waste_mb=512.0):
         super().__init__(daemon=True, name="runtime-worker")
+        from nvspool.batch import BatchRunner
         self.make_engine = make_engine
         self.catalog = dict(catalog) if catalog else {}
         self.open_model = open_model
         self.default_context = default_context
-        self.jobs = queue.Queue()
+        self.max_batch = max(1, int(max_batch or 1))
+        self.batch_runner = BatchRunner(
+            max_batch=self.max_batch,
+            kv_budget_mb=kv_budget_mb,
+            max_pad_waste_mb=max_pad_waste_mb,
+        )
+        self.jobs = _JobQueue()
         self.ready = threading.Event()
         self.engine = None
         self.error = None
@@ -200,6 +263,7 @@ class Worker(threading.Thread):
                 job.emit(DONE)
                 continue
             self.busy = True
+            batched_handled = False
             try:
                 if job.kind == "load":
                     job.emit(("result", self._load_model(**job.args)))
@@ -216,44 +280,71 @@ class Worker(threading.Thread):
                         self._load_model(target, strategy=args.get("strategy"))
                     if self.engine is None:
                         raise ValueError("no model loaded; select a model first")
-                    args["on_text"] = lambda t: job.emit(("text", t))
-                    args["on_reasoning"] = lambda t: job.emit(("reasoning", t))
-                    args["stop"] = job.cancel.is_set
-                    if use_web:
-                        from nvspool.web import WebResearchPipeline, load_config
-                        cfg = web_config if web_config is not None else load_config()
-                        pipeline = WebResearchPipeline(self.engine.complete)
-                        res = pipeline.run(
-                            args["messages"], cfg,
-                            mode=web_mode,
-                            strategy=args.get("strategy"),
-                            max_tokens=args.get("max_tokens"),
-                            temperature=args.get("temperature", 0.0),
-                            top_p=args.get("top_p", 1.0),
-                            seed=args.get("seed", 0),
-                            thinking=args.get("thinking"),
-                            reasoning_effort=args.get("reasoning_effort"),
-                            stop_strings=args.get("stop_strings"),
-                            on_text=args["on_text"],
-                            on_reasoning=args["on_reasoning"],
-                            on_status=lambda s: job.emit(("status", s)),
-                            on_sources=lambda s: job.emit(("sources", s)),
-                            stop=args["stop"],
+                    can_batch = (
+                        not use_web
+                        and self.batch_runner.is_batchable_job(job)
+                        and getattr(self.engine, "rt", None) is not None
+                        and getattr(self.engine, "session", None) is not None
+                    )
+                    if can_batch:
+                        strat = args.get("strategy")
+                        if strat and strat != self.engine.strategy:
+                            self.engine.set_strategy(strat)
+                        batched_handled = True
+                        def _refresh_status():
+                            try:
+                                self.status_cache = self.engine.status()
+                            except Exception:
+                                pass
+                        self.batch_runner.run(
+                            self.engine,
+                            job,
+                            peek_next=self.jobs.peek,
+                            pop_next=self.jobs.pop_nowait,
+                            snapshot_prefix=self.jobs.snapshot_prefix,
+                            remove_job=self.jobs.remove_job,
+                            on_tick=_refresh_status,
                         )
-                        job.emit(("result", {
-                            "content": res.content,
-                            "reasoning": res.reasoning,
-                            "tool_texts": [],
-                            "finish_reason": res.finish_reason,
-                            "usage": res.usage,
-                            "stats": res.stats or {"model": f"{self.engine.p.name}:{self.engine.strategy}"},
-                            "sources": [s.to_dict() for s in res.sources],
-                            "queries": res.queries,
-                        }))
                     else:
-                        job.emit(("result", self.engine.complete(**args)))
+                        args["on_text"] = lambda t: job.emit(("text", t))
+                        args["on_reasoning"] = lambda t: job.emit(("reasoning", t))
+                        args["stop"] = job.cancel.is_set
+                        if use_web:
+                            from nvspool.web import WebResearchPipeline, load_config
+                            cfg = web_config if web_config is not None else load_config()
+                            pipeline = WebResearchPipeline(self.engine.complete)
+                            res = pipeline.run(
+                                args["messages"], cfg,
+                                mode=web_mode,
+                                strategy=args.get("strategy"),
+                                max_tokens=args.get("max_tokens"),
+                                temperature=args.get("temperature", 0.0),
+                                top_p=args.get("top_p", 1.0),
+                                seed=args.get("seed", 0),
+                                thinking=args.get("thinking"),
+                                reasoning_effort=args.get("reasoning_effort"),
+                                stop_strings=args.get("stop_strings"),
+                                on_text=args["on_text"],
+                                on_reasoning=args["on_reasoning"],
+                                on_status=lambda s: job.emit(("status", s)),
+                                on_sources=lambda s: job.emit(("sources", s)),
+                                stop=args["stop"],
+                            )
+                            job.emit(("result", {
+                                "content": res.content,
+                                "reasoning": res.reasoning,
+                                "tool_texts": [],
+                                "finish_reason": res.finish_reason,
+                                "usage": res.usage,
+                                "stats": res.stats or {"model": f"{self.engine.p.name}:{self.engine.strategy}"},
+                                "sources": [s.to_dict() for s in res.sources],
+                                "queries": res.queries,
+                            }))
+                        else:
+                            job.emit(("result", self.engine.complete(**args)))
             except Exception as e:
-                job.emit(("error", e))
+                if not batched_handled:
+                    job.emit(("error", e))
             finally:
                 self.busy = False
                 try:
@@ -263,7 +354,8 @@ class Worker(threading.Thread):
                     )
                 except Exception:
                     pass
-                job.emit(DONE)
+                if not batched_handled:
+                    job.emit(DONE)
 
     def submit(self, job):
         self.jobs.put(job)
@@ -289,6 +381,12 @@ class Worker(threading.Thread):
         s["loading"] = self.loading
         s["available_models"] = list(self.available())
         s["can_switch"] = self.open_model is not None
+        s["max_batch"] = self.max_batch
+        s["active_batch"] = self.batch_runner.active_batch
+        s["peak_batch"] = self.batch_runner.peak_batch
+        s["batch_agg_tok_s"] = round(self.batch_runner.last_agg_tok_s, 2)
+        s["kv_cache_mb"] = round(self.batch_runner.last_kv_mb, 1)
+        s["padding_waste_mb"] = round(self.batch_runner.last_pad_waste_mb, 1)
         return s
 
 
@@ -594,7 +692,12 @@ def create_app(worker):
                 "seed": seed, "stop_strings": stop,
                 "thinking": thinking, "reasoning_effort": reasoning_effort}
         job = Job("chat", args, asyncio.get_running_loop())
+        was_busy = worker.busy
+        ahead = worker.jobs.qsize()
         worker.submit(job)
+        if body.get("stream") and not use_web and (was_busy or ahead > 0):
+            detail = f"Queued ({ahead + 1} ahead)..." if ahead > 0 else "Queued — waiting for active prefill/step..."
+            job.emit(("status", {"stage": "queued", "detail": detail}))
         model = f"{name}:{strat}"
         cid, created = f"chatcmpl-{uuid.uuid4().hex[:24]}", int(time.time())
 
@@ -690,9 +793,15 @@ def create_app(worker):
 
 
 def serve(make_engine=None, host="127.0.0.1", port=11500, open_browser=False,
-          catalog=None, open_model=None, default_context=None):
+          catalog=None, open_model=None, default_context=None,
+          max_batch=4, kv_budget_mb=2048.0, max_pad_waste_mb=512.0,
+          cap_bump_note=""):
     import uvicorn
-    worker = Worker(make_engine, catalog=catalog, open_model=open_model, default_context=default_context)
+    worker = Worker(
+        make_engine, catalog=catalog, open_model=open_model,
+        default_context=default_context, max_batch=max_batch,
+        kv_budget_mb=kv_budget_mb, max_pad_waste_mb=max_pad_waste_mb,
+    )
     worker.start()
     if make_engine is not None:
         print("loading...", flush=True)
@@ -702,15 +811,17 @@ def serve(make_engine=None, host="127.0.0.1", port=11500, open_browser=False,
     e = worker.engine
     url = f"http://{host}:{port}"
     avail = worker.available()
+    batch_note = (f"max-batch {max_batch} (exact capped at 2)" if max_batch > 1 else "max-batch 1")
     if e is not None:
         others = [n for n in avail if n != e.p.name]
         extra = f" (switchable: {', '.join(others)})" if others else ""
-        print(f"serving {', '.join(e.p.model_names())} (default {e.p.name}:{e.strategy}, cap {e.p.cap}, "
-              f"context {e.p.context}, path {e.p.path}) on {url}{extra}", flush=True)
+        cap_desc = f"cap {e.p.cap}{cap_bump_note}"
+        print(f"serving {', '.join(e.p.model_names())} (default {e.p.name}:{e.strategy}, {cap_desc}, "
+              f"{batch_note}, context {e.p.context}, path {e.p.path}) on {url}{extra}", flush=True)
     else:
         names = ", ".join(avail) if avail else "none found (run 'nvspool pull <model>' or pass '--models-dir')"
         ctx_note = f", context {default_context}" if default_context else ""
-        print(f"wrapper mode on {url} — no model loaded yet (available: {names}{ctx_note})", flush=True)
+        print(f"wrapper mode on {url} — no model loaded yet ({batch_note}, available: {names}{ctx_note})", flush=True)
     print(f"baseline web app: {url}/", flush=True)
     if open_browser:
         import webbrowser
@@ -728,14 +839,16 @@ def ps(port=11500, host="127.0.0.1"):
         print(f"no nvspool server on {host}:{port} ({err})")
         return 1
     print(format_stats(s))
-    print(f"busy {s.get('busy')}, queued {s.get('queued')}")
+    print(f"busy {s.get('busy')}, active_batch {s.get('active_batch', 0)}/{s.get('max_batch', 1)}, queued {s.get('queued')}")
     return 0
 
 
 def main(argv, open_browser=False):
     from nvspool import storage
+    from nvspool.batch import DEFAULT_KV_BUDGET_MB, DEFAULT_MAX_BATCH, DEFAULT_MAX_PAD_WASTE_MB, cap_for_batch
     from nvspool.chat import open_engine
     from nvspool.profile import format_models_help, resolve, split_name, validate_context
+    from nvspool.sysmem import host_ram_gb
 
     ap = argparse.ArgumentParser(
         prog="nvspool app" if open_browser else "nvspool serve",
@@ -753,18 +866,29 @@ def main(argv, open_browser=False):
     ap.add_argument("--ram-gb", type=int, help="memory tier from the profile's tiers table (e.g. 15, 10, 8, 6)")
     ap.add_argument("--context", type=int, help="context limit in tokens, prompt plus reply (default: 65536)")
     ap.add_argument("--path", help="expert execution path (A, B, or C; default: C)")
+    ap.add_argument("--max-batch", type=int, default=DEFAULT_MAX_BATCH,
+                    help=(f"max concurrent decode requests (default: {DEFAULT_MAX_BATCH}; exact auto-capped at 2; "
+                          "on >=24 GB hosts without pinned --ram-gb/--cap, scales pool cap logarithmically; "
+                          "pass 1 to disable batching)"))
+    ap.add_argument("--kv-budget-mb", type=float, default=DEFAULT_KV_BUDGET_MB,
+                    help=f"KV cache admission cap in MiB for concurrent batching (default: {int(DEFAULT_KV_BUDGET_MB)})")
+    ap.add_argument("--max-pad-waste-mb", type=float, default=DEFAULT_MAX_PAD_WASTE_MB,
+                    help=f"max BatchKVCache left-padding waste in MiB before deferring admission (default: {int(DEFAULT_MAX_PAD_WASTE_MB)})")
     ap.add_argument("--models-dir", action="append", default=[], metavar="DIR",
                     help="directory containing ready fast/shared model stores to expose for switching (repeatable)")
     ap.add_argument("--lazy", action="store_true",
                     help="start immediately without preloading a model; load on selection in the browser or API")
     storage.add_args(ap)
     a = ap.parse_args(argv)
+    if a.max_batch < 1:
+        ap.error(f"max-batch must be >= 1, got {a.max_batch}")
     if a.context is not None:
         try:
             validate_context(a.context)
         except ValueError as err:
             ap.error(str(err))
 
+    host_gb = host_ram_gb()
     models_dirs = list(a.models_dir)
     if a.store_dir:
         models_dirs.append(str(Path(a.store_dir).expanduser().parent))
@@ -775,9 +899,16 @@ def main(argv, open_browser=False):
     initial_model = a.model if (a.model and not a.lazy) else None
     initial_store = None
     initial_base = None
+    initial_cap = a.cap
+    cap_bump_note = ""
     if initial_model is not None:
         initial_base, _ = split_name(initial_model)
         p0 = resolve(initial_model, cap=a.cap, path=a.path, ram_gb=a.ram_gb, context=a.context)
+        if a.cap is None and a.ram_gb is None and a.max_batch > 1:
+            bumped = cap_for_batch(p0.cap, a.max_batch, host_gb=host_gb)
+            if bumped != p0.cap:
+                initial_cap = bumped
+                cap_bump_note = f" [base {p0.cap} + log-batch bump; pass --ram-gb/--cap to pin]"
         initial_store = storage.ensure(p0, a.storage, a.src, a.store_dir, a.side)
         overrides[initial_base] = initial_store
         models_dirs.append(str(Path(initial_store).expanduser().parent))
@@ -792,15 +923,22 @@ def main(argv, open_browser=False):
         cap = a.cap if (a.cap is not None and name == initial_base) else None
         use_ram = ram_gb if ram_gb is not None else (a.ram_gb if a.ram_gb in entry["tiers"] else None)
         use_ctx = context if context is not None else a.context
+        if cap is None and use_ram is None and a.max_batch > 1:
+            p_sw = resolve(name, path=a.path, strategy=strategy, context=use_ctx)
+            bumped = cap_for_batch(p_sw.cap, a.max_batch, host_gb=host_gb)
+            if bumped != p_sw.cap:
+                cap = bumped
         return open_engine(name, cap=cap, path=a.path, strategy=strategy, ram_gb=use_ram,
                            store=entry["store"], context=use_ctx)
 
     make_eng = (
-        (lambda: open_engine(initial_model, a.cap, a.path, ram_gb=a.ram_gb, store=initial_store, context=a.context))
+        (lambda: open_engine(initial_model, initial_cap, a.path, ram_gb=a.ram_gb, store=initial_store, context=a.context))
         if initial_model is not None else None
     )
     serve(make_eng, a.host, a.port, open_browser=open_browser, catalog=catalog,
-          open_model=_open_model, default_context=a.context)
+          open_model=_open_model, default_context=a.context,
+          max_batch=a.max_batch, kv_budget_mb=a.kv_budget_mb,
+          max_pad_waste_mb=a.max_pad_waste_mb, cap_bump_note=cap_bump_note)
 
 
 def app_main(argv):

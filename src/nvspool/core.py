@@ -17,7 +17,7 @@ import mlx.nn as nn
 from mlx_lm.utils import _get_classes, load_tokenizer
 
 from nvspool import adapters
-from nvspool.policy import Policy
+from nvspool.policy import BatchCapOverflow, Policy
 from nvspool.pooled import PooledSwitchGLU, make_pooled_block, make_split_hooks
 from nvspool.profile import expand_cap
 from nvspool.store import ExpertStore
@@ -234,8 +234,11 @@ class Runtime:
         self.check_every = int(check_every)
         self.timing = dict.fromkeys(self.TIMED, 0.0)
         self.timing_tokens = 0
+        self.timing_steps = 0
         self.timing_wall = 0.0
         self._tok_start = None
+        self._batch_size = 1
+        self._last_batch_size = 1
 
     def _init_prefetch(self, k):
         """Decode prefetch: on a reply token, layer
@@ -268,7 +271,9 @@ class Runtime:
 
     def reset_timing(self):
         self.timing = dict.fromkeys(self.TIMED, 0.0)
-        self.timing_tokens, self.timing_wall, self._tok_start = 0, 0.0, None
+        self.timing_tokens, self.timing_steps, self.timing_wall, self._tok_start = 0, 0, 0.0, None
+        self._batch_size = 1
+        self._last_batch_size = 1
 
     def check_pools(self):
         for layer, pooled in self.pooled.items():
@@ -285,6 +290,9 @@ class Runtime:
         self.prompt_len = int(prompt_len)
         self.policy.begin_request()
         self.missing, self.waiting_layers = [], []
+        self.batch_tokens = 0
+        self._batch_size = 1
+        self._last_batch_size = 1
         self.sweep_stats = {"chunks": 0, "groups": 0, "experts_read": 0, "union": 0}
         if getattr(self, "ple_store", None) is not None:
             self.ple_store.reset_stats()
@@ -299,17 +307,20 @@ class Runtime:
         self.store.context = (self.request, "prefill", self.pos)
         self.sweep_stats["chunks"] += 1
 
-    def begin_token(self, pos):
+    def begin_token(self, pos, batch_size=1):
         if self._pending:
             raise RuntimeError(f"prefetch for layers {sorted(self._pending)} never landed")
         self._visit_idx = 0
         now = time.perf_counter()
-        if self._tok_start is not None:          # wall time of the previous reply token
+        if self._tok_start is not None:          # wall time of the previous reply step
             self.timing_wall += now - self._tok_start
-            self.timing_tokens += 1
+            self.timing_tokens += getattr(self, "_last_batch_size", 1)
+            self.timing_steps = getattr(self, "timing_steps", 0) + 1
         self.pos = int(pos)
+        self._batch_size = int(batch_size)
         t = self.pos - self.prompt_len
         self._tok_start = now if t >= 0 else None
+        self._last_batch_size = self._batch_size if t >= 0 else 1
         self._timed = t >= 0
         self.policy.begin_token(t)
         self.store.context = (self.request, "decode" if t >= 0 else "prefill", self.pos)
@@ -320,12 +331,14 @@ class Runtime:
         if self.pos >= self.prompt_len:
             self.missing.append(self._token_missing)
             self.waiting_layers.append(self._token_waits)
+            self.batch_tokens = getattr(self, "batch_tokens", 0) + getattr(self, "_batch_size", 1)
 
     def end_request(self):
         """Closes the last reply token's timing and runs the pool check once."""
         if self._tok_start is not None:
             self.timing_wall += time.perf_counter() - self._tok_start
-            self.timing_tokens += 1
+            self.timing_tokens += getattr(self, "_last_batch_size", 1)
+            self.timing_steps = getattr(self, "timing_steps", 0) + 1
             self._tok_start = None
         self.check_pools()
 
@@ -366,8 +379,12 @@ class Runtime:
           ("pool", used_host, weights, tm, t0)       otherwise."""
         rank, gates = self.adapter.scores(router, x)
         wanted = self.adapter.wanted(router, gates)
+        # Distinguish multi-token prompt chunk ([1, S>1, D] or 2D [S>1, D]) from batched decode ([B>1, 1, D]).
+        is_chunk = (x.shape[0] > 1) if x.ndim == 2 else (x.ndim >= 3 and x.shape[-2] > 1)
         next_layer = None
-        if self.pos >= self.prompt_len and x.size == x.shape[-1]:
+        # Decode prefetch hides SSD latency at B=1, but at B>1 speculative reads over-read
+        # 2.5-3x and thrash the shared LRU pool. Keep decode prefetch active for B=1 only.
+        if self.pos >= self.prompt_len and not is_chunk and x.size == x.shape[-1]:
             if self._visit_order:
                 v = self._visit_idx
                 self._visit_idx = v + 1
@@ -393,33 +410,73 @@ class Runtime:
         self.sync_seconds += t_sync - started
         r = np.asarray(rank if rank.dtype == mx.float32 else rank.astype(mx.float32)).reshape(-1, rank.shape[-1])
         w = np.asarray(wanted).reshape(-1, wanted.shape[-1])
-        tm = self.timing if getattr(self, "_timed", False) and r.shape[0] == 1 else None
+        tm = self.timing if getattr(self, "_timed", False) and not is_chunk else None
         if tm is not None:
             tm["sync"] += t_sync - started
             tm["host"] += time.perf_counter() - t_sync
-        if r.shape[0] > 1 and self.sweep:         # a prompt chunk: exact sweep under the cap
+        if is_chunk and self.sweep:               # a prompt chunk: exact sweep under the cap
             return "sweep", gates, np.asarray(wanted), None, None
         landed = self._land_prefetch(layer, tm) if layer in self._pending else None
-        used_rows = []
-        for i in range(r.shape[0]):               # >1 row only when a prompt chunk is batched
+        is_batched_decode = (not is_chunk) and r.shape[0] > 1
+        if is_batched_decode:
             t0 = time.perf_counter()
-            d = self.policy.route(layer, r[i], w[i])
+            try:
+                bd = self.policy.route_batch(layer, r, w)
+            except BatchCapOverflow:
+                if self.sweep:
+                    return "sweep", gates, np.asarray(wanted), None, None
+                raise
             if tm is not None:
                 tm["policy"] += time.perf_counter() - t0
-            self._apply(layer, d)
-            self._token_missing += len(d.missing)
-            used = d.used
+            self._apply(layer, bd)
+            self._token_missing += sum(len(m) for m in bd.missing_rows)
+            used_rows = bd.used_rows
             if getattr(self, "stock_sweep", False):
-                # the stock pick order (the router's own argpartition order), so the weighted
-                # sum adds in the same order as the stock block; substitutes keep the policy's
-                keep = set(int(e) for e in used)
-                used = [int(e) for e in w[i] if int(e) in keep] + [e for e in used if int(e) not in set(int(v) for v in w[i])]
-            used_rows.append(used)
-        if landed:
-            self.prefetch_stats["used"] += len(set(landed) & set(d.wanted))
+                ordered = []
+                for i, used in enumerate(used_rows):
+                    keep = set(int(e) for e in used)
+                    wi_set = set(int(v) for v in w[i])
+                    ordered.append([int(e) for e in w[i] if int(e) in keep] + [e for e in used if int(e) not in wi_set])
+                used_rows = ordered
+            if landed:
+                all_wanted = {e for row in bd.wanted_rows for e in row}
+                self.prefetch_stats["used"] += len(set(landed) & all_wanted)
+        else:
+            used_rows = []
+            for i in range(r.shape[0]):           # 1 row in decode, >1 only when sweep is off
+                t0 = time.perf_counter()
+                d = self.policy.route(layer, r[i], w[i])
+                if tm is not None:
+                    tm["policy"] += time.perf_counter() - t0
+                self._apply(layer, d)
+                self._token_missing += len(d.missing)
+                used = d.used
+                if getattr(self, "stock_sweep", False):
+                    # the stock pick order (the router's own argpartition order), so the weighted
+                    # sum adds in the same order as the stock block; substitutes keep the policy's
+                    keep = set(int(e) for e in used)
+                    used = [int(e) for e in w[i] if int(e) in keep] + [e for e in used if int(e) not in set(int(v) for v in w[i])]
+                used_rows.append(used)
+            if landed:
+                self.prefetch_stats["used"] += len(set(landed) & set(d.wanted))
         if pred is not None:
-            p = np.asarray(pred).reshape(-1)
-            self._issue_prefetch(next_layer, np.argsort(-p, kind="stable")[:self.prefetch_k].tolist())
+            if r.shape[0] == 1:
+                p = np.asarray(pred).reshape(-1)
+                self._issue_prefetch(next_layer, np.argsort(-p, kind="stable")[:self.prefetch_k].tolist())
+            else:
+                p2 = np.asarray(pred).reshape(r.shape[0], -1)
+                # Aggregate per-row top-k predictions ranked by max score across the batch,
+                # bounded so prefetch never crowds out active pool slots.
+                max_pf = getattr(self, "prefetch_batch_cap", None)
+                if max_pf is None:
+                    max_pf = min(r.shape[0] * self.prefetch_k, max(self.prefetch_k, self.policy.cap_for(next_layer) // 3))
+                cand = set()
+                for i in range(p2.shape[0]):
+                    cand.update(int(e) for e in np.argsort(-p2[i], kind="stable")[:self.prefetch_k])
+                pmax = p2.max(axis=0)
+                guess = sorted(cand, key=lambda e: (-float(pmax[e]), e))[:max_pf]
+                if guess:
+                    self._issue_prefetch(next_layer, guess)
         t0 = time.perf_counter()
         k = min(len(u) for u in used_rows)
         used = np.asarray([u[:k] for u in used_rows], dtype=np.uint32).reshape(*wanted.shape[:-1], k)
@@ -526,26 +583,29 @@ class Runtime:
         reply = [r for r in led if r[1] == "decode"]
         pre = [r for r in led if r[1] == "prefetch"]
         prompt = [r for r in led if r[1] == "prefill"]
-        n = max(len(self.missing), 1)
+        n_steps = max(len(self.missing), 1)
+        n_tok = max(getattr(self, "batch_tokens", 0) or len(self.missing), 1)
         visits = len(self._visit_order) if self._visit_order else len(self.man["moe_layers"])
         k = self.man["picks"] * visits
         out = {
-            "reply_tokens": len(self.missing),
+            "reply_tokens": getattr(self, "batch_tokens", 0) or len(self.missing),
+            "reply_steps": len(self.missing),
             "bytes_reply": sum(r[5] for r in reply),
             "bytes_prompt": sum(r[5] for r in prompt),
-            "mb_per_reply_token": sum(r[5] for r in reply) / n / 1e6,
+            "mb_per_reply_token": sum(r[5] for r in reply) / n_tok / 1e6,
+            "mb_per_reply_step": sum(r[5] for r in reply) / n_steps / 1e6,
             "read_seconds_reply": sum(r[6] for r in reply),
             "reads_reply": len(reply),
             "picks_missing": int(sum(self.missing)),
-            "picks_missing_share": sum(self.missing) / (n * k),
-            "waiting_layers_per_token": sum(self.waiting_layers) / n,
+            "picks_missing_share": sum(self.missing) / (n_tok * k),
+            "waiting_layers_per_token": sum(self.waiting_layers) / n_steps,
             "peak_pool": max(L.peak for L in self.policy.layers.values()) if self.policy.layers else 0,
             "sweep": dict(self.sweep_stats),
             # decode prefetch (0 when off). mb_per_reply_token above is demand reads only.
             "prefetch_k": self.prefetch_k,
-            "mb_prefetch_per_reply_token": sum(r[5] for r in pre) / n / 1e6,
-            "mb_total_per_reply_token": (sum(r[5] for r in reply) + sum(r[5] for r in pre)) / n / 1e6,
-            "prefetch": dict(self.prefetch_stats, wait_ms_per_token=1e3 * self.prefetch_wait / n),
+            "mb_prefetch_per_reply_token": sum(r[5] for r in pre) / n_tok / 1e6,
+            "mb_total_per_reply_token": (sum(r[5] for r in reply) + sum(r[5] for r in pre)) / n_tok / 1e6,
+            "prefetch": dict(self.prefetch_stats, wait_ms_per_token=1e3 * self.prefetch_wait / n_tok),
         }
         if getattr(self, "ple_store", None) is not None:
             out["ple"] = dict(self.ple_store.stats)

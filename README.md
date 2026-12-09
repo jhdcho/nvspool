@@ -332,8 +332,23 @@ nvspool serve --lazy --models-dir /Volumes/External/nvspool-models
 ```
 
 The server listens on `127.0.0.1:11500` by default; set `--host` and `--port` to change it. It
-handles one request at a time with one model in RAM. To connect OpenCode, Cline, Continue, Open
-WebUI or any OpenAI SDK:
+keeps one model in RAM and supports **continuous concurrent batching** (`--max-batch 4` by default):
+
+- **How batching works:** Incoming requests matching the active model and strategy prefill one at a
+  time via layer-major prefill (preserving prefix cache reuse and 500–800 tok/s prefill), then share
+  batched `[B, 1]` decode steps with independent per-request sampling, SSE streaming, and instant
+  slot eviction on client disconnect. Model or strategy switches cleanly drain the active batch
+  first.
+- **Safety & RAM rules:** `exact` strategy is automatically capped at `max-batch 2` (diminishing
+  returns beyond 2 on SSD), small-cap tiers (`cap = 20`) auto-cap to avoid pool thrashing, and a
+  live KV/padding admission gate (`--kv-budget-mb`, `--max-pad-waste-mb 512`) defers batching
+  widely mismatched prompt lengths. On `>= 24 GB` Macs where neither `--ram-gb` nor `--cap` is
+  pinned, `--max-batch > 1` applies a logarithmic pool-cap bump (e.g. `cap 71 -> 95` at `B=2`,
+  `71 -> 119` at `B=4`, ~+1.6/+3.3 GB) to cut shared-pool SSD misses in half (reaching **~51–53
+  tok/s aggregate** across 4 concurrent streams on Qwen4-35B-A3B in ~11.6 GB RAM). Pass `--ram-gb`
+  or `--cap` to keep the pool strictly pinned, or `--max-batch 1` for single-request mode.
+
+To connect OpenCode, Cline, Continue, Open WebUI or any OpenAI SDK:
 
 - Base URL: `http://127.0.0.1:11500/v1`
 - API key: any string
@@ -376,6 +391,8 @@ loads a model on the first `/v1/models/load` or chat request that names one. `--
 | `--models-dir DIR` | `app`, `serve` | Directory of ready fast/shared stores to expose in the switcher & `/v1/models` (repeatable) |
 | `--lazy` | `app`, `serve` | Start at ~0 GB MLX RAM without preloading; load on first selection or API request |
 | `--host`, `--port` | `app`, `serve` | Server bind address and port (default: `127.0.0.1:11500`) |
+| `--max-batch N` | `app`, `serve` | Max concurrent decode requests (default: `4`; `exact` auto-capped at `2`; logarithmic `cap` bump on `>= 24 GB` Macs unless `--ram-gb`/`--cap` is pinned; pass `1` to disable) |
+| `--kv-budget-mb`, `--max-pad-waste-mb` | `app`, `serve` | Live KV cache (`2048` MiB) and left-padding waste (`512` MiB) admission caps for concurrent batching |
 | `--max-tokens N`, `--temp T` | `run` | Reply token cap and sampling temperature (default: `0.0` greedy) |
 
 `nvspool --help` and `nvspool <cmd> --help` print every option and model profile; `nvspool models`

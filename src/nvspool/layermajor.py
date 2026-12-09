@@ -548,7 +548,7 @@ def _unique_row_passes(tok):
 # ----- the pass -----------------------------------------------------------------
 
 def prefill(rt, model, cache, ids, chunk, pos0=0, snap=None, overlap=True, prefetch_min=4096,
-            piece=PIECE, eval_every=1, deterministic=False, macro_chunk=0):
+            piece=PIECE, eval_every=1, deterministic=False, macro_chunk=0, stop=None):
     """Run tokens `ids` (all but the prompt's last) through every layer, filling `cache`.
     snap: a token count inside ids where a copy of each layer's cache is taken.
     macro_chunk: when > 0, split ids into outer macro-chunks of this many tokens and run the
@@ -620,9 +620,13 @@ def prefill(rt, model, cache, ids, chunk, pos0=0, snap=None, overlap=True, prefe
             empty_layer(rt, l, release=True)
         mx.clear_cache()
 
+    from nvspool.session import PrefillCancelled
+
     snaps = [None] * len(visits) if snap else None
     try:
         for mi, (ma, mb) in enumerate(mbounds):
+            if stop is not None and stop():
+                raise PrefillCancelled()
             is_last_macro = (mi == len(mbounds) - 1)
             macro_len = mb - ma
             cuts = sorted({ma, mb, *range(ma + chunk, mb, chunk)}
@@ -654,6 +658,8 @@ def prefill(rt, model, cache, ids, chunk, pos0=0, snap=None, overlap=True, prefe
 
             pending = prefetch_first(0)
             for pos, (vi, li, lay, meta) in enumerate(visits):
+                if stop is not None and stop():
+                    raise PrefillCancelled()
                 fam.begin_visit(tm, meta, H)
                 c = cache[vi]
                 # A. attention
@@ -835,8 +841,11 @@ class LayerMajorSession(Session):
         self.macro_chunk = int(macro_chunk or 0)
         self.last_lm_stats = None
 
-    def prefill(self, ids, snapshot_at=None):
+    def prefill(self, ids, snapshot_at=None, stop=None):
+        from nvspool.session import PrefillCancelled
         ids = [int(t) for t in ids]
+        if stop is not None and stop():
+            raise PrefillCancelled()
         started = time.perf_counter()
         cache, rest = (None, ids)
         if self.prefix is not None:
@@ -846,7 +855,7 @@ class LayerMajorSession(Session):
         reused = len(ids) - len(rest)
         if len(rest) - 1 <= self.chunk:      # the parent repeats the (copying, non-consuming) lookup
             del cache
-            return super().prefill(ids, snapshot_at=snapshot_at)
+            return super().prefill(ids, snapshot_at=snapshot_at, stop=stop)
         rt = self.rt
         rt.begin_request(len(ids))
         rt.policy.begin_token(reused - len(ids))
@@ -857,10 +866,12 @@ class LayerMajorSession(Session):
         snaps, lm = prefill(rt, self.model, cache, rest[:-1], self.chunk, pos0=reused, snap=snap,
                             overlap=self.overlap, prefetch_min=self.prefetch_min,
                             eval_every=self.eval_every, deterministic=self.deterministic,
-                            macro_chunk=self.macro_chunk)
+                            macro_chunk=self.macro_chunk, stop=stop)
         if snaps is not None and all(s is not None for s in snaps):
             self.prefix.insert_cache(KEY, ids[:snapshot_at], snaps)
         self.last_lm_stats = lm
+        if stop is not None and stop():
+            raise PrefillCancelled()
         pos = len(ids) - 1
         rt.begin_token(pos)
         logits = self.model(mx.array([[rest[-1]]]), cache=cache)
