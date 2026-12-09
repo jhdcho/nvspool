@@ -35,7 +35,7 @@ from nvspool.chat import (
     strip_markers,
 )
 from nvspool.policy import parse_strategy
-from nvspool.session import KEY as PREFIX_KEY, eos_ids
+from nvspool.session import KEY as PREFIX_KEY, PrefillCancelled, eos_ids
 from nvspool.sysmem import rusage
 
 
@@ -407,8 +407,11 @@ class BatchRunner:
                 if prepared is None:
                     prepared = self._prepare_job(engine, job)
                 ids, snap, think, open_think, max_new, sampler, temp, seed, stop_strings = prepared
+                job.emit(("status", {"stage": "prefill", "detail": f"Prefilling {len(ids):,} tokens..."}))
                 # Prefill single sequence cleanly via LayerMajorSession (with prefix cache reuse)
-                c_one, logits_one, pstats = engine.session.prefill(ids, snapshot_at=snap)
+                c_one, logits_one, pstats = engine.session.prefill(
+                    ids, snapshot_at=snap, stop=job.cancel.is_set
+                )
                 eval_cache(c_one)
                 mx.eval(logits_one)
                 # Sample first token
@@ -440,6 +443,9 @@ class BatchRunner:
                 self.active_batch = len(active)
                 self.peak_batch = max(self.peak_batch, len(active))
                 return True
+            except PrefillCancelled:
+                job.emit(DONE)
+                return False
             except Exception as exc:
                 job.emit(("error", exc))
                 job.emit(DONE)

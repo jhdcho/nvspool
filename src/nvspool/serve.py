@@ -671,7 +671,12 @@ def create_app(worker):
                 "seed": seed, "stop_strings": stop,
                 "thinking": thinking, "reasoning_effort": reasoning_effort}
         job = Job("chat", args, asyncio.get_running_loop())
+        was_busy = worker.busy
+        ahead = worker.jobs.qsize()
         worker.submit(job)
+        if body.get("stream") and not use_web and (was_busy or ahead > 0):
+            detail = f"Queued ({ahead + 1} ahead)..." if ahead > 0 else "Queued — waiting for active prefill/step..."
+            job.emit(("status", {"stage": "queued", "detail": detail}))
         model = f"{name}:{strat}"
         cid, created = f"chatcmpl-{uuid.uuid4().hex[:24]}", int(time.time())
 

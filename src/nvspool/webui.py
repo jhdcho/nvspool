@@ -874,9 +874,20 @@ async function refreshMeta() {
       if (typeof s.context === "number" && s.context > 0 && s.model) {
         parts.push((s.context >= 1024 ? Math.round(s.context / 1024) + "K" : s.context) + " ctx");
       }
-      const dec = (s.last_request && typeof s.last_request.decode_tok_s === "number") ? s.last_request.decode_tok_s : s.decode_tok_s;
-      if (typeof dec === "number" && dec > 0 && s.model) parts.push(dec.toFixed(1) + " tok/s");
-      if (s.busy && !s.loading) parts.push("busy");
+      const dec = (s.active_batch > 1 && typeof s.batch_agg_tok_s === "number" && s.batch_agg_tok_s > 0)
+        ? s.batch_agg_tok_s
+        : ((s.last_request && typeof s.last_request.decode_tok_s === "number") ? s.last_request.decode_tok_s : s.decode_tok_s);
+      if (typeof dec === "number" && dec > 0 && s.model) {
+        parts.push(dec.toFixed(1) + (s.active_batch > 1 ? " agg tok/s" : " tok/s"));
+      }
+      if (typeof s.active_batch === "number" && s.active_batch > 1) {
+        parts.push("batch " + s.active_batch + "/" + (s.max_batch || s.active_batch));
+      } else if (s.busy && !s.loading) {
+        parts.push("busy");
+      }
+      if (typeof s.queued === "number" && s.queued > 0) {
+        parts.push(s.queued + " queued");
+      }
       statsEl.textContent = parts.length ? parts.join(" · ") : "Ready · 127.0.0.1";
     }
     updateControls();
@@ -1295,6 +1306,7 @@ form.addEventListener("submit", async (e) => {
         }
         const d = obj.choices?.[0]?.delta;
         if (d && d.reasoning_content && epoch === chatEpoch) {
+          if (!reasoningText && !replyText) ui.statusEl.hidden = true;
           reasoningText += d.reasoning_content;
           ui.thinkDetails.hidden = false;
           ui.thinkBody.textContent = reasoningText;

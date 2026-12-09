@@ -25,6 +25,10 @@ from mlx_lm.models.cache import LRUPromptCache, make_prompt_cache
 KEY = "runtime"   # one model per process
 
 
+class PrefillCancelled(Exception):
+    """Raised when a caller's stop() predicate triggers during prompt prefill."""
+
+
 def _flatten_arrays(obj, out):
     if obj is None:
         return
@@ -76,7 +80,7 @@ class Session:
             self.prefix = None
 
     # ----- prefill ---------------------------------------------------------------
-    def prefill(self, ids, snapshot_at=None):
+    def prefill(self, ids, snapshot_at=None, stop=None):
         """Returns (cache, logits of the last prompt token, stats).
 
         snapshot_at (milestone 4): also store a copy of the cache covering ids[:snapshot_at].
@@ -85,6 +89,8 @@ class Session:
         drops the empty think block of earlier turns), and then the next turn still reuses
         everything up to that point instead of prefilling the whole conversation again."""
         ids = [int(t) for t in ids]
+        if stop is not None and stop():
+            raise PrefillCancelled()
         started = time.perf_counter()
         cache, rest = (None, ids)
         if self.prefix is not None:
@@ -100,6 +106,8 @@ class Session:
         if snapshot_at is not None and self.prefix is not None and reused < snapshot_at < len(ids):
             snap = snapshot_at - reused          # a chunk boundary is put exactly there
         while len(rest) - done > 1:
+            if stop is not None and stop():
+                raise PrefillCancelled()
             n = min(self.chunk, len(rest) - 1 - done)
             if snap is not None and done < snap:
                 n = min(n, snap - done)
@@ -112,6 +120,8 @@ class Session:
             pos += n
             if snap is not None and done == snap:
                 self.prefix.insert_cache(KEY, ids[:snapshot_at], copy.deepcopy(cache))
+        if stop is not None and stop():
+            raise PrefillCancelled()
         rt.begin_token(pos)
         logits = self.model(mx.array([[rest[-1]]]), cache=cache)
         rt.end_token()
@@ -129,7 +139,15 @@ class Session:
         """sampler (milestone 4): an mlx-lm sampler on log-probabilities, used instead of temp.
         stop: called after each token has been through the model; True ends the reply there,
         so the stored cache still covers every token returned."""
-        cache, logits, stats = self.prefill(ids, snapshot_at=snapshot_at)
+        try:
+            cache, logits, stats = self.prefill(ids, snapshot_at=snapshot_at, stop=stop)
+        except PrefillCancelled:
+            if hasattr(self.rt, "end_request"):
+                self.rt.end_request()
+            return [], {"prompt_tokens": len(ids), "reused_tokens": 0, "prefilled_tokens": 0,
+                        "prefill_seconds": 0.0, "prefill_tok_s": None, "chunk": self.chunk,
+                        "chunk_seconds": [], "gen_seconds": 0.0, "decode_tok_s": 0.0,
+                        "time_to_first_token": 0.0, "stopped": True}
         key = mx.random.key(seed)
         out, pos = [], len(ids)
         started = time.perf_counter()

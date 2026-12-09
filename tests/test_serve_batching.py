@@ -483,6 +483,8 @@ async def _run_http_stress_tests():
             assert res["done"], f"burst[{i}] missing [DONE]"
             assert res["text"] == ref_texts[i], f"burst[{i}] mismatch: {res['text']!r} != {ref_texts[i]!r}"
             assert res["usage"]["completion_tokens"] == ref_counts[i]
+            stages = [c["nvspool_status"]["stage"] for c in res["chunks"] if c.get("nvspool_status")]
+            assert "prefill" in stages, f"burst[{i}] missing prefill status event: {stages}"
         assert w4.batch_runner.peak_batch >= 2, f"expected concurrent batching, peak_batch={w4.batch_runner.peak_batch}"
         _, st = await _http_get_json(srv.port, "/stats")
         assert st["active_batch"] == 0 and st["max_batch"] == 4
@@ -606,9 +608,32 @@ async def _run_http_stress_tests():
         print("  HTTP padding-waste gate & max_batch=2 queue cap: ok")
 
 
+def test_mid_prefill_cancellation():
+    """Session.prefill must abort cleanly on stop() between chunks without polluting prefix cache."""
+    from nvspool.session import PrefillCancelled
+
+    eng = _make_tiny_engine("top4", cap=71)
+    eng.session.chunk = 4
+    calls = {"n": 0}
+
+    def stop_on_second_check():
+        calls["n"] += 1
+        return calls["n"] >= 3
+
+    raised = False
+    try:
+        eng.session.prefill(list(range(1, 30)), stop=stop_on_second_check)
+    except PrefillCancelled:
+        raised = True
+    assert raised, "expected PrefillCancelled mid-prefill"
+    assert eng.session.prefix.nbytes == 0, "cancelled prefill must not pollute prefix cache"
+    print(f"  test_mid_prefill_cancellation: ok (aborted after {calls['n']} stop checks)")
+
+
 def main():
     test_policy_helpers()
     test_core_prefetch_disabled_when_b_gt_1()
+    test_mid_prefill_cancellation()
     asyncio.run(_run_http_stress_tests())
     print("test_serve_batching: all passed")
 
