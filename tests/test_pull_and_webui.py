@@ -190,7 +190,7 @@ def main():
     # 9. Baseline web UI served at GET / is offline, IME-safe, and guards New-chat races.
     assert "http://" not in BASELINE_HTML and "https://" not in BASELINE_HTML
     assert "!e.isComposing" in BASELINE_HTML
-    assert "chatEpoch" in BASELINE_HTML
+    assert "activeStreams" in BASELINE_HTML and "detachVisibleStream" in BASELINE_HTML and "history-live-dot" in BASELINE_HTML
     assert "/v1/chat/completions" in BASELINE_HTML and "/v1/models" in BASELINE_HTML and "/stats" in BASELINE_HTML
     assert "/v1/models/load" in BASELINE_HTML and "/v1/models/unload" in BASELINE_HTML
     assert "optgroup" in BASELINE_HTML and "autoScroll" in BASELINE_HTML and "isNearBottom" in BASELINE_HTML
