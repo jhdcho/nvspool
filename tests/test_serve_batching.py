@@ -586,7 +586,7 @@ async def _run_http_stress_tests():
     w_pad = Worker(
         make_engine=lambda: _make_tiny_engine("top4", cap=71, step_delay_s=0.015),
         max_batch=2,
-        max_pad_waste_mb=0.002,  # allows ~8 tok slack, rejects 38-tok mismatch (~9.5 KiB)
+        max_pad_waste_mb=0.004,  # allows <=16 tok slack (after decode_burst=8), rejects 38-tok mismatch (~9.5 KiB)
     )
     with _LiveServer(w_pad) as srv:
         short_p = "alpha beta"
@@ -598,14 +598,70 @@ async def _run_http_stress_tests():
         assert all(r["done"] for r in res_pair)
         assert w_pad.batch_runner.peak_batch == 1, f"padding gate should have serialized mismatched lengths, got peak={w_pad.batch_runner.peak_batch}"
 
-        # Now send 4 equal-length requests: zero padding waste -> should batch at peak_batch == 2 (capped by max_batch=2)
+        # Now send 4 equal-length requests: zero padding waste -> should batch to max_batch=2
         eq_res = await asyncio.gather(*[
-            _http_stream_sse(srv.port, {"model": "tiny-moe:top4", "messages": [{"role": "user", "content": "one two three four"}], "max_tokens": 10, "stream": True})
+            _http_stream_sse(srv.port, {"model": "tiny-moe:top4", "messages": [{"role": "user", "content": "one two three four"}], "max_tokens": 20, "stream": True})
             for _ in range(4)
         ])
         assert all(r["done"] for r in eq_res)
         assert w_pad.batch_runner.peak_batch == 2, f"equal lengths should batch to max_batch=2, got peak={w_pad.batch_runner.peak_batch}"
         print("  HTTP padding-waste gate & max_batch=2 queue cap: ok")
+
+    # 4. Paced admission + resumable sliced prefill + quick-prompt fast-track
+    w_paced = Worker(
+        make_engine=lambda: _make_tiny_engine("top4", cap=71, step_delay_s=0.008),
+        max_batch=4,
+    )
+    w_paced.batch_runner.decode_burst = 4
+    w_paced.batch_runner.prefill_slice = 8
+    w_paced.batch_runner.quick_prompt_max = 10
+    long_30 = " ".join(f"tok{i}" for i in range(30))
+    quick_4 = "alpha beta gamma"
+
+    # Compute B=1 references for long_30 and quick_4
+    ref_long_quick = {}
+    w_ref = Worker(make_engine=lambda: _make_tiny_engine("top4", cap=71), max_batch=1)
+    with _LiveServer(w_ref) as srv:
+        for key, prompt_txt in [("long", long_30), ("quick", quick_4)]:
+            r = await _http_stream_sse(srv.port, {
+                "model": "tiny-moe:top4",
+                "messages": [{"role": "user", "content": prompt_txt}],
+                "max_tokens": 12,
+                "temperature": 0.0,
+                "stream": True,
+            })
+            assert r["done"]
+            ref_long_quick[key] = r["text"]
+
+    with _LiveServer(w_paced) as srv:
+        # Start Chat 1 decoding (max_tokens=28), then submit long_30 (31 tok -> 4 slices of 8!)
+        # and quick_4 (4 tok <= 10 -> fast-tracked ahead of long_30's slices!)
+        async def timed_stream(prompt_txt, max_tok, delay_s):
+            if delay_s:
+                await asyncio.sleep(delay_s)
+            t0 = time.perf_counter()
+            r = await _http_stream_sse(srv.port, {
+                "model": "tiny-moe:top4",
+                "messages": [{"role": "user", "content": prompt_txt}],
+                "max_tokens": max_tok,
+                "temperature": 0.0,
+                "stream": True,
+            })
+            r["done_t"] = time.perf_counter() - t0
+            return r
+
+        r_c1, r_long, r_quick = await asyncio.gather(
+            timed_stream(prompts[0], 28, 0.0),
+            timed_stream(long_30, 12, 0.01),
+            timed_stream(quick_4, 12, 0.02),
+        )
+        assert r_c1["done"] and r_long["done"] and r_quick["done"]
+        assert r_long["text"] == ref_long_quick["long"], f"sliced long parity mismatch: {r_long['text']!r} != {ref_long_quick['long']!r}"
+        assert r_quick["text"] == ref_long_quick["quick"], f"fast-track quick parity mismatch"
+        long_details = [c["nvspool_status"]["detail"] for c in r_long["chunks"] if c.get("nvspool_status")]
+        assert any("%)" in d for d in long_details), f"expected sliced % progress status on long prompt, got {long_details}"
+        assert w_paced.batch_runner.peak_batch >= 2
+        print(f"  HTTP paced + sliced prefill + quick fast-track: ok (peak_batch={w_paced.batch_runner.peak_batch}, slices={sum('%)' in d for d in long_details)}, exact parity)")
 
 
 def test_mid_prefill_cancellation():

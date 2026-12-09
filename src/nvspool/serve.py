@@ -69,6 +69,25 @@ class _JobQueue:
         with self._lock:
             return self._dq.popleft() if self._dq else None
 
+    def snapshot_prefix(self, is_compatible):
+        """Return contiguous compatible jobs at the head of the queue (stopping at the first barrier)."""
+        with self._lock:
+            out = []
+            for j in self._dq:
+                if not is_compatible(j):
+                    break
+                out.append(j)
+            return out
+
+    def remove_job(self, target):
+        """Remove a specific job object if still present; returns True if removed."""
+        with self._lock:
+            for i, j in enumerate(self._dq):
+                if j is target:
+                    del self._dq[i]
+                    return True
+            return False
+
     def qsize(self):
         with self._lock:
             return len(self._dq)
@@ -282,6 +301,8 @@ class Worker(threading.Thread):
                             job,
                             peek_next=self.jobs.peek,
                             pop_next=self.jobs.pop_nowait,
+                            snapshot_prefix=self.jobs.snapshot_prefix,
+                            remove_job=self.jobs.remove_job,
                             on_tick=_refresh_status,
                         )
                     else:

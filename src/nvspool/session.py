@@ -29,6 +29,115 @@ class PrefillCancelled(Exception):
     """Raised when a caller's stop() predicate triggers during prompt prefill."""
 
 
+class PrefillState:
+    """Resumable single-sequence prefill state for sliced / interleaved scheduling.
+
+    Allows BatchRunner to prefill a long prompt in bounded slices (e.g. 2,048 tokens)
+    between decode bursts for already-active chats, without holding multiple partial
+    caches or corrupting LRUPromptCache on cancellation.
+    """
+
+    def __init__(self, session, ids, snapshot_at=None):
+        self.session = session
+        self.ids = [int(t) for t in ids]
+        self.snapshot_at = snapshot_at
+        self.started = time.perf_counter()
+        self.cache, self.rest = (None, self.ids)
+        if session.prefix is not None:
+            self.cache, self.rest = session.prefix.fetch_nearest_cache(KEY, self.ids)
+        if self.cache is None or not self.rest:
+            self.cache, self.rest = make_prompt_cache(session.model), self.ids
+        self.reused = len(self.ids) - len(self.rest)
+        self.done = 0
+        self.pos = self.reused
+        self.chunk_seconds = []
+        self.snap = None
+        if snapshot_at is not None and session.prefix is not None and self.reused < snapshot_at < len(self.ids):
+            self.snap = snapshot_at - self.reused
+        self.started_rt = False
+
+    @property
+    def total_tokens(self):
+        return len(self.ids)
+
+    @property
+    def body_total(self):
+        return max(0, len(self.rest) - 1)
+
+    @property
+    def remaining_body(self):
+        return max(0, self.body_total - self.done)
+
+    @property
+    def prefilled_tokens(self):
+        return self.reused + self.done
+
+    def advance(self, slice_tokens=None, stop=None):
+        """Advance prefill by up to `slice_tokens` body tokens (or finish all if None).
+
+        Returns `(cache, logits, stats)` once the prompt's final token has been evaluated,
+        or `None` when more slices remain.
+        """
+        if stop is not None and stop():
+            raise PrefillCancelled()
+        sess = self.session
+        rt = sess.rt
+
+        # Fast path: when finishing everything from scratch (e.g. no active decode streams),
+        # delegate directly to the session's native prefill (LayerMajorSession when available).
+        if slice_tokens is None and self.done == 0:
+            return sess.prefill(self.ids, snapshot_at=self.snapshot_at, stop=stop)
+
+        if not self.started_rt:
+            rt.begin_request(len(self.ids))
+            self.started_rt = True
+        else:
+            # Restore prompt_len after interleaved decode steps set rt.prompt_len = 0
+            rt.prompt_len = len(self.ids)
+
+        budget = self.remaining_body if slice_tokens is None else min(int(slice_tokens), self.remaining_body)
+        ran = 0
+        while ran < budget and self.remaining_body > 0:
+            if stop is not None and stop():
+                raise PrefillCancelled()
+            n = min(sess.chunk, budget - ran, self.remaining_body)
+            if self.snap is not None and self.done < self.snap:
+                n = min(n, self.snap - self.done)
+            t0 = time.perf_counter()
+            rt.begin_chunk(self.pos, n)
+            sess.model(mx.array([self.rest[self.done : self.done + n]]), cache=self.cache)
+            mx.eval(_cache_arrays(self.cache))
+            self.chunk_seconds.append(time.perf_counter() - t0)
+            self.done += n
+            self.pos += n
+            ran += n
+            if self.snap is not None and self.done == self.snap:
+                sess.prefix.insert_cache(KEY, self.ids[: self.snapshot_at], copy.deepcopy(self.cache))
+
+        if self.remaining_body > 0:
+            return None
+
+        if stop is not None and stop():
+            raise PrefillCancelled()
+        rt.prompt_len = len(self.ids)
+        rt.begin_token(self.pos)
+        logits = sess.model(mx.array([[self.rest[-1]]]), cache=self.cache)
+        rt.end_token()
+        mx.eval(logits)
+        seconds = time.perf_counter() - self.started
+        new = len(self.rest)
+        stats = {
+            "prompt_tokens": len(self.ids),
+            "reused_tokens": self.reused,
+            "prefilled_tokens": new,
+            "prefill_seconds": seconds,
+            "prefill_tok_s": new / seconds if seconds > 0 else None,
+            "chunk": sess.chunk,
+            "chunk_seconds": self.chunk_seconds,
+        }
+        return self.cache, logits, stats
+
+
 def _flatten_arrays(obj, out):
     if obj is None:
         return
@@ -78,6 +187,10 @@ class Session:
             self.prefix = LRUPromptCache(max_size=self._prefix_entries, max_bytes=self._prefix_bytes)
         else:
             self.prefix = None
+
+    def start_prefill(self, ids, snapshot_at=None):
+        """Create a resumable PrefillState for sliced/interleaved prompt prefill."""
+        return PrefillState(self, ids, snapshot_at=snapshot_at)
 
     # ----- prefill ---------------------------------------------------------------
     def prefill(self, ids, snapshot_at=None, stop=None):

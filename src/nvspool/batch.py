@@ -42,6 +42,9 @@ from nvspool.sysmem import rusage
 DEFAULT_MAX_BATCH = 4
 DEFAULT_MAX_PAD_WASTE_MB = 512.0
 DEFAULT_KV_BUDGET_MB = 2048.0
+DEFAULT_DECODE_BURST = 8
+DEFAULT_PREFILL_SLICE = 2048
+DEFAULT_QUICK_PROMPT_MAX = 512
 
 
 def cap_for_batch(base_cap, max_batch, experts=None, host_gb=None):
@@ -314,13 +317,30 @@ class _BatchSlot:
 
 
 class BatchRunner:
-    """Runs continuous batched decode on the worker thread for compatible chat jobs."""
+    """Runs continuous batched decode on the worker thread for compatible chat jobs.
+
+    Scheduling policy:
+      - Paced decode-first admission: admit at most one new prefill/slice per
+        `decode_burst` decode steps so active streams never freeze waiting for a
+        queue of prefills to all finish back-to-back.
+      - Resumable sliced prefill: prompts longer than `prefill_slice` (2,048 tok)
+        arriving while other chats decode advance one slice per pacing cycle with
+        live % status updates, keeping worst-case decode stalls bounded (~2.5s).
+      - Quick-prompt fast-track: prompts <= `quick_prompt_max` (512 tok) before any
+        model/strategy barrier can join ahead of a multi-slice long prompt.
+    """
 
     def __init__(self, max_batch=DEFAULT_MAX_BATCH, kv_budget_mb=DEFAULT_KV_BUDGET_MB,
-                 max_pad_waste_mb=DEFAULT_MAX_PAD_WASTE_MB):
+                 max_pad_waste_mb=DEFAULT_MAX_PAD_WASTE_MB,
+                 decode_burst=DEFAULT_DECODE_BURST,
+                 prefill_slice=DEFAULT_PREFILL_SLICE,
+                 quick_prompt_max=DEFAULT_QUICK_PROMPT_MAX):
         self.max_batch = max(1, int(max_batch or 1))
         self.kv_budget_mb = float(kv_budget_mb)
         self.max_pad_waste_mb = float(max_pad_waste_mb)
+        self.decode_burst = max(1, int(decode_burst))
+        self.prefill_slice = max(1, int(prefill_slice))
+        self.quick_prompt_max = max(0, int(quick_prompt_max))
         self.active_batch = 0
         self.peak_batch = 0
         self.last_agg_tok_s = 0.0
@@ -378,11 +398,14 @@ class BatchRunner:
             sampler = make_sampler(temp=temp, top_p=top_p)
         return ids, snap, think, open_think, max_new, sampler, temp, int(args.get("seed") or 0), args.get("stop_strings")
 
-    def run(self, engine, initial_job, peek_next, pop_next, on_tick=None):
+    def run(self, engine, initial_job, peek_next, pop_next,
+            snapshot_prefix=None, remove_job=None, on_tick=None):
         """Execute initial_job and continuously admit compatible queued jobs until drained.
 
         peek_next() -> next Job or None (non-blocking)
         pop_next()  -> pops that next Job (non-blocking)
+        snapshot_prefix(is_compat) -> contiguous compatible jobs before first barrier
+        remove_job(job) -> removes specific job from queue if still present
         """
         from nvspool.serve import DONE
 
@@ -395,95 +418,216 @@ class BatchRunner:
 
         active = []
         bcache = None
+        prefill_slot = None   # {"job": Job, "prepared": tuple, "state": PrefillState}
         peak_in_run = 0
         step_idx = 0
+        steps_since_admit = 0
 
-        def admit_job(job, prepared=None):
+        def get_prepared(job):
+            prep = getattr(job, "_prepared", None)
+            if prep is None:
+                prep = self._prepare_job(engine, job)
+                job._prepared = prep
+            return prep
+
+        def promote_prefilled(job, prepared, c_one, logits_one, pstats):
             nonlocal bcache, peak_in_run
+            ids, snap, think, open_think, max_new, sampler, temp, seed, stop_strings = prepared
+            eval_cache(c_one)
+            mx.eval(logits_one)
+            if sampler is not None:
+                mx.random.seed(seed)
+                lp = logits_one[0, -1] - mx.logsumexp(logits_one[0, -1])
+                first_tok = int(sampler(lp[None]).item())
+            elif temp > 0:
+                first_tok = int(mx.random.categorical(logits_one[0, -1] / temp, key=mx.random.key(seed)).item())
+            else:
+                first_tok = int(mx.argmax(logits_one[0, -1]).item())
+
+            slot = _BatchSlot(
+                engine, job, ids, snap, think, open_think, max_new,
+                sampler, temp, seed, stop_strings, pstats, first_tok, eos,
+            )
+            if slot.done:
+                slot.finish(single_cache=c_one, batch_peak=max(peak_in_run, 1))
+                job.emit(DONE)
+                return False
+
+            if bcache is None:
+                bcache = to_batch_cache(c_one)
+            else:
+                extend_batch_cache(bcache, c_one)
+            eval_cache(bcache)
+            active.append(slot)
+            peak_in_run = max(peak_in_run, len(active))
+            self.active_batch = len(active)
+            self.peak_batch = max(self.peak_batch, len(active))
+            return True
+
+        def advance_prefill_entry(entry, slice_tokens):
+            """Advance an in-progress PrefillState by one slice (or all if slice_tokens is None).
+
+            Returns ("promoted" | "sliced" | "done" | "cancelled").
+            """
+            job = entry["job"]
             if job.cancel.is_set():
                 job.emit(DONE)
-                return False
+                return "cancelled"
+            st = entry["state"]
             try:
-                if prepared is None:
-                    prepared = self._prepare_job(engine, job)
-                ids, snap, think, open_think, max_new, sampler, temp, seed, stop_strings = prepared
-                job.emit(("status", {"stage": "prefill", "detail": f"Prefilling {len(ids):,} tokens..."}))
-                # Prefill single sequence cleanly via LayerMajorSession (with prefix cache reuse)
-                c_one, logits_one, pstats = engine.session.prefill(
-                    ids, snapshot_at=snap, stop=job.cancel.is_set
-                )
-                eval_cache(c_one)
-                mx.eval(logits_one)
-                # Sample first token
-                if sampler is not None:
-                    mx.random.seed(seed)
-                    lp = logits_one[0, -1] - mx.logsumexp(logits_one[0, -1])
-                    first_tok = int(sampler(lp[None]).item())
-                elif temp > 0:
-                    first_tok = int(mx.random.categorical(logits_one[0, -1] / temp, key=mx.random.key(seed)).item())
-                else:
-                    first_tok = int(mx.argmax(logits_one[0, -1]).item())
-
-                slot = _BatchSlot(
-                    engine, job, ids, snap, think, open_think, max_new,
-                    sampler, temp, seed, stop_strings, pstats, first_tok, eos,
-                )
-                if slot.done:
-                    slot.finish(single_cache=c_one, batch_peak=max(peak_in_run, 1))
-                    job.emit(DONE)
-                    return False
-
-                if bcache is None:
-                    bcache = to_batch_cache(c_one)
-                else:
-                    extend_batch_cache(bcache, c_one)
-                eval_cache(bcache)
-                active.append(slot)
-                peak_in_run = max(peak_in_run, len(active))
-                self.active_batch = len(active)
-                self.peak_batch = max(self.peak_batch, len(active))
-                return True
+                res = st.advance(slice_tokens=slice_tokens, stop=job.cancel.is_set)
             except PrefillCancelled:
                 job.emit(DONE)
-                return False
+                return "cancelled"
             except Exception as exc:
                 job.emit(("error", exc))
                 job.emit(DONE)
+                return "done"
+            if res is None:
+                done_tok = st.prefilled_tokens
+                tot_tok = st.total_tokens
+                pct = int(round(100.0 * done_tok / max(tot_tok, 1)))
+                job.emit(("status", {
+                    "stage": "prefill",
+                    "detail": f"Prefilling {done_tok:,} / {tot_tok:,} tokens ({pct}%)...",
+                }))
+                return "sliced"
+            c_one, logits_one, pstats = res
+            promoted = promote_prefilled(job, entry["prepared"], c_one, logits_one, pstats)
+            return "promoted" if promoted else "done"
+
+        def start_and_advance_job(job, prepared=None, slice_tokens=None):
+            """Start a job's prefill and advance one slice (or full if slice_tokens is None).
+
+            Returns the entry dict if more slices remain (caller stores in prefill_slot), else None.
+            """
+            if job.cancel.is_set():
+                job.emit(DONE)
+                return None
+            try:
+                if prepared is None:
+                    prepared = get_prepared(job)
+                ids, snap = prepared[0], prepared[1]
+                job.emit(("status", {"stage": "prefill", "detail": f"Prefilling {len(ids):,} tokens..."}))
+                st = engine.session.start_prefill(ids, snapshot_at=snap)
+            except Exception as exc:
+                job.emit(("error", exc))
+                job.emit(DONE)
+                return None
+            entry = {"job": job, "prepared": prepared, "state": st}
+            outcome = advance_prefill_entry(entry, slice_tokens=slice_tokens)
+            return entry if outcome == "sliced" else None
+
+        def compatible_candidates():
+            if snapshot_prefix is not None and remove_job is not None:
+                return snapshot_prefix(lambda j: self._same_batch_target(engine, j))
+            nxt = peek_next()
+            if nxt is not None and self._same_batch_target(engine, nxt):
+                return [nxt]
+            return []
+
+        def take_job(target):
+            if remove_job is not None:
+                return remove_job(target)
+            if peek_next() is target:
+                pop_next()
+                return True
+            return False
+
+        def step_admission_once():
+            """Perform at most ONE unit of prefill work (paced decode-first admission)."""
+            nonlocal prefill_slot
+
+            # Drop any already-cancelled head jobs cheaply without consuming our pacing budget
+            while True:
+                head = peek_next()
+                if head is not None and head.cancel.is_set():
+                    pop_next()
+                    head.emit(DONE)
+                else:
+                    break
+
+            # If nobody is decoding and a sliced prefill is in progress, finish it at full speed
+            if not active and prefill_slot is not None:
+                entry = prefill_slot
+                prefill_slot = None
+                advance_prefill_entry(entry, slice_tokens=None)
+                return True
+
+            if len(active) >= eff_max:
                 return False
 
-        def admit_from_queue():
-            while len(active) < eff_max:
-                nxt = peek_next()
-                if nxt is None:
-                    break
-                if nxt.cancel.is_set():
-                    pop_next()
-                    nxt.emit(DONE)
+            # Gather compatible queued jobs before the first model/strategy/unload barrier
+            cands = compatible_candidates()
+            valid = []
+            for j in cands:
+                if j.cancel.is_set():
+                    if take_job(j):
+                        j.emit(DONE)
                     continue
-                if not self._same_batch_target(engine, nxt):
-                    # Incompatible model/strategy/load/unload/web job: do not skip past it;
-                    # drain active batch first so ordering and unload-before-load stay strict.
-                    break
-                # Check KV + left-padding admission gate before popping from queue
                 try:
-                    prepared = self._prepare_job(engine, nxt)
+                    prep = get_prepared(j)
                 except Exception as exc:
-                    pop_next()
-                    nxt.emit(("error", exc))
-                    nxt.emit(DONE)
+                    if take_job(j):
+                        j.emit(("error", exc))
+                        j.emit(DONE)
                     continue
-                new_len = len(prepared[0])
-                if not self._can_admit_memory(active, new_len, kv_bpt):
-                    break
-                pop_next()
-                admit_job(nxt, prepared=prepared)
+                valid.append((j, prep))
 
-        admit_job(initial_job)
-        admit_from_queue()
+            # Rule 3 (Quick-prompt fast-track): let a short prompt (<= quick_prompt_max)
+            # jump ahead of a waiting or in-progress multi-slice long prompt, provided it
+            # fits the KV/padding gate and leaves room for any active prefill_slot.
+            room_for_new = eff_max - len(active) - (1 if prefill_slot is not None else 0)
+            if self.quick_prompt_max > 0 and room_for_new > 0 and valid:
+                for j, prep in valid:
+                    plen = len(prep[0])
+                    if plen <= self.quick_prompt_max and self._can_admit_memory(active, plen, kv_bpt):
+                        if take_job(j):
+                            sl = self.prefill_slice if active else None
+                            rem = start_and_advance_job(j, prepared=prep, slice_tokens=sl)
+                            if rem is not None and prefill_slot is None:
+                                prefill_slot = rem
+                            return True
+
+            # Rule 2 (Continue resumable sliced prefill): advance 1 slice (2,048 tok) then yield
+            if prefill_slot is not None:
+                sl = self.prefill_slice if active else None
+                outcome = advance_prefill_entry(prefill_slot, slice_tokens=sl)
+                if outcome != "sliced":
+                    prefill_slot = None
+                return True
+
+            # Rule 1 (FIFO admission): start 1 compatible job that fits the KV/padding gate
+            for j, prep in valid:
+                plen = len(prep[0])
+                if not self._can_admit_memory(active, plen, kv_bpt):
+                    continue
+                if take_job(j):
+                    sl = self.prefill_slice if active else None
+                    prefill_slot = start_and_advance_job(j, prepared=prep, slice_tokens=sl)
+                    return True
+            return False
+
+        # Admit the initial job immediately (nobody is decoding yet -> full-speed prefill).
+        # Do NOT greedily drain the queue before the first decode burst!
+        start_and_advance_job(initial_job, slice_tokens=None)
 
         try:
-            while active:
-                # Drop any clients that disconnected before this tick
+            while active or prefill_slot is not None:
+                # Immediately drop a cancelled in-progress prefill without waiting for decode_burst
+                if prefill_slot is not None and prefill_slot["job"].cancel.is_set():
+                    prefill_slot["job"].emit(DONE)
+                    prefill_slot = None
+
+                # If nothing is decoding yet (e.g. initial_job finished in 1 tok or was cancelled),
+                # perform 1 admission/prefill step now.
+                if not active:
+                    if not step_admission_once():
+                        break
+                    steps_since_admit = 0
+                    continue
+
+                # Drop any clients that disconnected before this decode tick
                 pre_keep = []
                 pre_next = []
                 for idx, s in enumerate(active):
@@ -497,7 +641,8 @@ class BatchRunner:
                 if not pre_next:
                     active = []
                     bcache = None
-                    break
+                    self.active_batch = 0
+                    continue
                 if len(pre_keep) < len(active):
                     filter_batch_cache(bcache, pre_keep)
                     eval_cache(bcache)
@@ -517,6 +662,7 @@ class BatchRunner:
                 dt = max(time.perf_counter() - t0, 1e-6)
                 self.last_agg_tok_s = B / dt
                 step_idx += 1
+                steps_since_admit += 1
 
                 if step_idx % 8 == 1 and bcache is not None:
                     self.last_kv_mb = batch_cache_bytes(bcache) / (2**20)
@@ -564,10 +710,20 @@ class BatchRunner:
                 if on_tick is not None:
                     on_tick()
 
-                # Admit any newly arrived staggered requests cleanly between decode ticks
-                if active:
-                    admit_from_queue()
+                # Paced admission: after `decode_burst` decode steps, run at most ONE
+                # prefill / prefill slice so active chats keep streaming smoothly.
+                # Only reset the counter when prefill work actually ran so idle-queue
+                # staggered arrivals still join on the very next tick.
+                if active and steps_since_admit >= self.decode_burst:
+                    if step_admission_once():
+                        steps_since_admit = 0
         finally:
+            if prefill_slot is not None:
+                try:
+                    prefill_slot["job"].emit(("error", RuntimeError("batch prefill aborted")))
+                    prefill_slot["job"].emit(DONE)
+                except Exception:
+                    pass
             # Fail-safe cleanup if an unexpected exception occurs mid-batch
             for s in active:
                 try:
