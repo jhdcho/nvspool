@@ -34,6 +34,10 @@ def parse_strategy(name, picks):
     raise ValueError(f"unknown strategy {name!r}")
 
 
+class BatchCapOverflow(RuntimeError):
+    """Raised when a batch's required expert union exceeds a layer's pool cap."""
+
+
 @dataclass
 class Decision:
     fetch: list            # expert ids to read now, in order
@@ -41,6 +45,15 @@ class Decision:
     used: list             # experts the token uses, best first
     wanted: list           # the model's own top k, best first
     missing: list = field(default_factory=list)  # ranks (0-based) of wanted experts not used
+
+
+@dataclass
+class BatchDecision:
+    fetch: list            # deduplicated expert ids to read now for the whole batch, in order
+    evict: list            # expert ids dropped, in order (evict[i] made room for fetch[i] when not None)
+    used_rows: list        # list[list[int]], length B, best first per sequence
+    wanted_rows: list      # list[list[int]], length B, best first per sequence
+    missing_rows: list     # list[list[int]], length B, 0-based missing ranks per sequence
 
 
 class LayerPool:
@@ -192,3 +205,140 @@ class Policy:
         for e in sorted(used, key=lambda e: (-scores[e], e)):
             L.resident.move_to_end(e)
         return Decision(fetch=fetch, evict=evict, used=used, wanted=wanted, missing=missing)
+
+    def _evict_for_batch(self, L, hard_protect, soft_protect, fill_reply, cap):
+        if len(L.resident) < cap:
+            return None
+        victim = None
+        if fill_reply:
+            for e in L.resident:
+                if e not in L.claims and e not in soft_protect:
+                    victim = e
+                    break
+        if victim is None:
+            for e in L.resident:
+                if e not in soft_protect:
+                    victim = e
+                    break
+        if victim is None:
+            for e in L.resident:
+                if e not in hard_protect:
+                    victim = e
+                    break
+        if victim is None:
+            raise BatchCapOverflow(f"no expert can be evicted under cap {cap}")
+        del L.resident[victim]
+        L.claims.discard(victim)
+        return victim
+
+    def route_batch(self, layer, scores_batch, picks_batch):
+        """Route B sequences simultaneously under one shared layer pool.
+
+        Guarantees Rule 1 (no expert selected for sequence i is evicted while
+        servicing sequence j in the same step) and Rule 2 (len(resident) <= cap),
+        and coalesces all missing experts into one deduplicated fetch list.
+        Raises BatchCapOverflow if the required expert union exceeds cap.
+        """
+        B = len(picks_batch)
+        if B == 0:
+            return BatchDecision([], [], [], [], [])
+        L = self.layer(layer)
+        cap = self.cap_for(layer)
+        reply = self.t >= 0
+        kind = self.kind if reply else "exact"
+        fill_reply = kind == "fill" and reply
+
+        wanted_rows = []
+        best_score = {}
+        for i in range(B):
+            sc = scores_batch[i]
+            pk = sorted({int(e) for e in picks_batch[i]}, key=lambda e: (-sc[e], e))
+            w = pk[: self.picks]
+            wanted_rows.append(w)
+            for e in w:
+                v = float(sc[e])
+                if e not in best_score or v > best_score[e]:
+                    best_score[e] = v
+
+        # Determine which experts MUST be resident for this batch step.
+        req_set = set()
+        if kind == "exact":
+            for w in wanted_rows:
+                req_set.update(w)
+        elif kind == "top":
+            for w in wanted_rows:
+                req_set.update(w[: self.r])
+        elif kind == "fill":
+            if self.t % self.width == 0:
+                L.claims = set()
+            for w in wanted_rows:
+                for e in w:
+                    if e in L.resident:
+                        L.claims.add(e)
+            cand = sorted(
+                {e for w in wanted_rows for e in w if e not in L.resident},
+                key=lambda e: (-best_score[e], e),
+            )
+            for e in cand:
+                if len(L.claims) >= cap:
+                    break
+                req_set.add(e)
+                L.claims.add(e)
+
+        if len(req_set) > cap:
+            raise BatchCapOverflow(
+                f"layer {layer}: batch of {B} requires {len(req_set)} experts > cap {cap}"
+            )
+
+        # Deterministic fetch order: highest cross-batch router score first.
+        to_fetch = sorted(
+            (e for e in req_set if e not in L.resident),
+            key=lambda e: (-best_score[e], e),
+        )
+        hard_protect = set(req_set)
+        soft_protect = set(req_set) | {e for w in wanted_rows for e in w if e in L.resident}
+        fetch, evict = [], []
+        for e in to_fetch:
+            evict.append(self._evict_for_batch(L, hard_protect, soft_protect, fill_reply, cap))
+            L.resident[e] = None
+            fetch.append(e)
+
+        if len(L.resident) > cap:
+            raise RuntimeError(f"layer {layer} holds {len(L.resident)} > cap {cap}")
+        L.peak = max(L.peak, len(L.resident))
+
+        k = min(self.picks, len(L.resident))
+        res_arr = None
+        used_rows, missing_rows = [], []
+        used_scores = {}
+        for i in range(B):
+            w = wanted_rows[i]
+            sc = scores_batch[i]
+            if all(e in L.resident for e in w):
+                used = list(w)
+            else:
+                if res_arr is None:
+                    res_arr = np.fromiter(L.resident.keys(), dtype=np.int64)
+                s = np.asarray(sc, dtype=np.float64)
+                order = np.lexsort((res_arr, -s[res_arr]))
+                used = [int(e) for e in res_arr[order[:k]]]
+            missing = [idx for idx, e in enumerate(w) if e not in L.resident]
+            if not reply and missing:
+                raise RuntimeError("prompt runs exact; a wanted expert is missing")
+            used_rows.append(used)
+            missing_rows.append(missing)
+            for e in used:
+                v = float(sc[e])
+                if e not in used_scores or v > used_scores[e]:
+                    used_scores[e] = v
+
+        # Touch used experts so the highest-scoring stay MRU (matching single-row route).
+        for e in sorted(used_scores, key=lambda e: (-used_scores[e], e)):
+            L.resident.move_to_end(e)
+        return BatchDecision(
+            fetch=fetch,
+            evict=evict,
+            used_rows=used_rows,
+            wanted_rows=wanted_rows,
+            missing_rows=missing_rows,
+        )
