@@ -383,7 +383,7 @@ speculative decode without OOMing on the full un-offloaded checkpoint:
 
 | Model | Variant / CLI | Peak OS RAM | Context tested | Decode speed | Why it exists |
 |---|---|---:|---:|---:|---|
-| **Qwen3.8-27B** *(dense 4-bit)* | `nvspool app qwen38-27b` ([docs/DENSE.md](docs/DENSE.md)) | **15.65–18.10 GiB** | **up to 128k** | **53.9–74.8 tok/s** (`512–8k`) · **24.7 / 15.8 tok/s** (`64k/128k`) | Stock Q4 hits `22.0 GiB` @ `8k` and OOMs/swaps at `64k–128k`; `nvspool dense` stays `<= 18.1 GiB` through `128k` with `+1.50 pp` holdout parity |
+| **Qwen3.8-27B** *(dense 4-bit)* | `nvspool app qwen38-27b` ([docs/DENSE.md](docs/DENSE.md)) | **15.65–18.10 GiB** | **up to 128k** | **53.9–74.8 tok/s** (`512–8k`) · **24.7 / 15.8 tok/s** (`64k/128k`) | Stock `mlx-lm` hits `24.4 / 28.2 GiB` (`bf16` KV) and `21.6 / 25.8 GiB` (`--kv-bits 4`) at `32k/64k`; `nvspool dense` stays `<= 18.1 GiB` through `128k` at `1.5–2.3×` faster decode with `+1.50 pp` holdout parity |
 | **Qwen4-35B-A3B** *(all experts resident)* | `nvspool app qwen4-35b:exactfast` (`cap=256`, MTP off) | **20.37–21.63 GiB** (`4k–64k`) · `26.20 GiB` (`128k`) | **up to 128k** | **50.4–55.1 tok/s** (`4k–64k`) · `5.5 tok/s`¹ (`128k`) | All 256 experts in RAM (`0` expert misses) + 11.5 GB PLE & 0.27 GB embeds on SSD (`~11.5 GiB` below 32.2 GB un-offloaded); concurrent-batch ready |
 | **Qwen4-35B-A3B `:turbo`** *(hero, Fixed `D=5` MTP)* | `nvspool app qwen4-35b:turbo` *(alias `exactfast-mtp`, `cap=256`)* | **21.10–21.42 GiB** (`4k–32k`) · **23.11 / 24.40 GiB** (`64k/128k`) | **up to 128k** | **106.5–120.9 tok/s** (`512–8k`) · **71.6** (`32k`) · **133.4 / 125.8 tok/s**² (`64k/128k`) | Adds `0.45 GiB` Q4 MTP sidecar + zero-copy `ReplaySSM`; stays **`24.4 GiB`** & **`500 tok/s` prefill** all the way to **`128k`** (`>7×` stock `exact`) |
 
@@ -392,21 +392,26 @@ speculative decode without OOMing on the full un-offloaded checkpoint:
 
 ### Key benchmarks (Prefill, Decode, RAM)
 
-Comparison across **Qwen3.8-27B**, **Qwen4 `< 10 GB`**, and **Qwen4 `~20–24 GB`** vs. un-offloaded
-Stock `mlx-lm` and Stock MTP. Rows marked *Reported / Estimated* cannot fit cleanly un-offloaded on
-a 36 GB Mac (`32.2–36+ GB` raw weights + KV/workspace OOMs):
+Comparison across **Qwen3.8-27B**, **Qwen4 `< 10 GB`**, and **Qwen4 `~20–24 GB`** vs. Stock
+`mlx-lm` (including built-in `--kv-bits 4` on Qwen3.8 and a fair disk-read PLE-only baseline on
+Qwen4) and Stock MTP. Rows marked *Reported / Estimated* cannot fit un-offloaded on a 36 GB Mac
+(`30.0–36+ GiB` raw weights + KV/workspace):
 
 | Model & Mode | Source | Prefill (`4k / 8k / 32k / 64k / 128k`) | Decode (`512 / 4k / 8k / 32k / 64k / 128k`) | Peak OS RAM (`4k / 8k / 32k / 64k / 128k`) |
 |---|---|---:|---:|---:|
-| **Qwen3.8-27B** — Stock Q4 (`mlx-lm`, no MTP) | Measured | `196.3 / 187.2 / ~173 / OOM / OOM` tok/s | `20.1 / 19.3 / 17.2 / — / OOM / OOM` tok/s | `19.48 / 21.96 / ~24+ / OOM / OOM` GiB |
+| **Qwen3.8-27B** — Stock Q4 (`mlx-lm`, `bf16` KV, no MTP) | Measured | `196.3 / 187.2 / 174.3 / 92.9 / —` tok/s | `20.1 / 19.3 / 17.2 / 18.6 / 16.5 / —` tok/s | `19.48 / 21.96 / 24.40 / 28.24 / —` GiB |
+| **Qwen3.8-27B** — Stock Q4 (`mlx-lm --kv-bits 4`, no MTP) | Measured | `— / — / 180.8 / 158.4 / —` tok/s | `— / — / — / 16.3 / 13.7 / —` tok/s | `— / — / 21.64 / 25.80 / —` GiB |
 | **Qwen3.8-27B** — Stock MTP baseline *(R1 `D=5`)* | Measured | `192.7 / 189.1 / ~165 / — / —` tok/s | `63.1 / 40.3 / 44.5 / — / — / —` tok/s *(Tier-2 `43.2` mean)* | `16.39 / 16.48 / 17.56 / ~21+ / —` GiB |
 | **Qwen3.8-27B** — `nvspool dense` *(Champion A2)* | Measured | **`200.8 / 195.2 / 164.7 / 134.8 / 89.4`** tok/s | **`74.8 / 53.9 / 63.5 / 38.1 / 24.7 / 15.8`** tok/s *(Tier-2 `55.3` med)* | **`15.65 / 15.68 / 16.13 / 16.77 / 18.10`** GiB |
 | **Qwen4-35B-A3B** — Stock `top4` (`cap=71`, `< 10 GB`) | Measured | `433 / 634 / 767 / 713 / 662` tok/s | `23.5 (short) / 20.4 / 21.6 / 20.7 / 19.4 / 19.1` tok/s | **`7.53 / 7.73 / 8.95 / 10.62 / 13.88`** GiB |
 | **Qwen4-35B-A3B** — `top4fast` (`cap=90`, `< 10 GB`) | Measured | **`437 / 665 / 812 / 772 / 680`** tok/s | **`— / 25.5 / 25.8 / 24.9 / 23.8 / 22.9`** tok/s *(Tier-2 **`28.7`** med)* | **`8.79 / 8.80 / 9.90 / 11.62 / 14.88`** GiB |
 | **Qwen4-35B-A3B** — `exactfast` (`cap=256`, `~21 GB`) | Measured | `559 / 562 / 548 / 497 / 443` tok/s (`686` @ `32k` LM) | **`— / 52.8 / 54.5 / 52.2 / 50.4 / 5.5¹`** tok/s | **`20.86 / 20.37 / 20.85 / 21.63 / 26.20¹`** GiB |
 | **Qwen4-35B-A3B** — `:turbo` (`exactfast-mtp`, `D=5`) | Measured | `538 / 529 / 523 / 523 / 500` tok/s | **`118.7 / 120.9 / 106.5 / 71.6 / 133.4² / 125.8²`** tok/s *(Tier-2 **`109.9`** med)* | **`21.10 / 21.42 / 21.23 / 23.11 / 24.40`** GiB |
+| **Qwen4-35B-A3B** — Stock `mlx-lm` + disk-read PLE only³ | Measured | `— / — / 976.1 / 946.4 / stalled³` tok/s | `59.0 (256) / — / — / 48.4 / 51.3 / stalled³` tok/s | `19.51 (256) / — / 23.02 / 25.40 / swap-stalled³` GiB |
 | **Qwen4-35B-A3B** — Un-offloaded Stock Q4 *(32-core est. / 64 GB+)* | Reported / Estimated | `~750–1,400` tok/s *(32-core est.; `~950–1,800` on 40-core)* | `~55–75` tok/s *(32-core est.; `~60–100` on 40-core)* | `32.2+ GB` weights *(OOM on 36 GB Mac)* |
 | **Qwen4-35B-A3B** — Un-offloaded Stock Q4 + MTP *(32-core est. / 64 GB+)* | Reported / Estimated | `~700–1,300` tok/s *(32-core est.)* | `~100–185` tok/s *(32-core est.; `~130–250` bursts on 40-core)* | `34–36+ GB` weights + KV *(OOM on 36 GB Mac)* |
+
+³ Fair stock `mlx-lm` baseline on Qwen4 with only the 11.5 GB PLE n-gram tables read from NVMe (`F_NOCACHE`; post-load `18.72 GiB`, zero other NVSpool optimizations — no blocked SDPA, no GDN fusion, no `DiskEmbedTokens`, no MTP, no Metal cache cap; stock `mlx-lm` also silently skips `--kv-bits` on Qwen4's `CacheList`). At `128k` on a 36 GB Mac, stock unblocked prefill SDPA hit wired-memory / swap thrashing (`25G MEM` + `19G` compressed RAM, `0% CPU` after `>8m45s`, aborted), whereas `qwen4-35b:turbo` completed `128k` cleanly in `24.40 GiB` (`500 tok/s` prefill, zero swap thrashing). On `Qwen3.8-27B`, `nvspool dense` saves **`11.47 GiB`** at `64k` vs stock `bf16` KV (`16.77` vs `28.24 GiB`, **`1.45×`** faster prefill & **`1.50×`** faster decode) and still saves **`9.03 GiB`** at `64k` even vs stock `--kv-bits 4` (`16.77` vs `25.80 GiB`, **`1.80×`** faster decode).
 
 - **Multi-turn NVMe `PrefixStateCache` TTFT (`F_NOCACHE`, `0.0%` discrepancy):**
   - `Qwen4-35B-A3B`: **`101.0 ms` @ `8k`** (`163.5×` speedup, `274 MB`) and **`299.1 ms` @ `32k`** (`200.9×` speedup, `903 MB`).
