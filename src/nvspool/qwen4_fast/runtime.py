@@ -21,6 +21,7 @@ Safety invariants enforced by default:
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import time
 from pathlib import Path
@@ -358,24 +359,25 @@ class Qwen4FastRuntime(Runtime):
             **kwargs,
         )
 
+    _SUPER_BEGIN_TOKEN_ACCEPTS_BATCH_SIZE: bool | None = None
+
+    def begin_token(self, pos: int, batch_size: int = 1) -> None:
+        """Compat wrapper around ``Runtime.begin_token`` supporting both single-arg and ``batch_size``."""
+        accepts = type(self)._SUPER_BEGIN_TOKEN_ACCEPTS_BATCH_SIZE
+        if accepts is None:
+            accepts = "batch_size" in inspect.signature(Runtime.begin_token).parameters
+            type(self)._SUPER_BEGIN_TOKEN_ACCEPTS_BATCH_SIZE = accepts
+        if accepts:
+            super().begin_token(pos, batch_size=int(batch_size))
+        else:
+            super().begin_token(pos)
+
     @property
     def model_fingerprint(self) -> str:
-        """Deterministic fingerprint over packed store manifest and config."""
-        payload = json.dumps(
-            {
-                "adapter": self.man.get("adapter"),
-                "experts": self.man.get("experts"),
-                "picks": self.man.get("picks"),
-                "bits": self.man.get("bits"),
-                "group_size": self.man.get("group_size"),
-                "model_type": self.config.get("model_type"),
-                "num_hidden_layers": self.config.get("text_config", self.config).get("num_hidden_layers"),
-                "hidden_size": self.config.get("text_config", self.config).get("hidden_size"),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        return hashlib.sha256(payload).hexdigest()[:32]
+        """Deterministic fingerprint over packed store manifest (checksums/source) and config."""
+        from nvspool.qwen4_fast.prefix_cache import compute_model_fingerprint
+
+        return compute_model_fingerprint(self.root)
 
     def _build(self):
         """Override ``Runtime._build`` to strip ``embed_tokens`` before ``load_weights`` when disk-backed."""
@@ -554,16 +556,12 @@ class Qwen4FastRuntime(Runtime):
 
         t0 = time.perf_counter()
         lm_stats: dict[str, Any] | None = None
+        # Never run layer-major prefill when Resident-Bypass is installed: layer-major empties
+        # and rebuilds expert pools in arbitrary order, invalidating Resident-Bypass's static slot map.
         should_layermajor = (
             bool(use_layermajor)
             and len(token_ids) > 1
-            and (
-                not self.enable_resident_bypass
-                or (
-                    bool(getattr(self, "use_layermajor_resident_prefill", True))
-                    and len(token_ids) >= int(getattr(self, "layermajor_resident_min_len", 512))
-                )
-            )
+            and not self.enable_resident_bypass
         )
 
         if should_layermajor:

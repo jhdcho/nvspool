@@ -537,6 +537,102 @@ class TestDenseCoreModules(unittest.TestCase):
     def test_cli_help_dispatch(self) -> None:
         self.assertEqual(dense_cli_main(["--help"]), 0)
 
+    def test_pr18_review_regressions_pack_frspec_and_serve(self) -> None:
+        from nvspool.dense.fr_spec import FRSpecLMHead
+        from nvspool.dense.pack import _canonicalize_module_path
+        from nvspool.dense.serve_adapter import DenseServeEngine, _DenseProfile
+
+        # #6: canonicalize per-module quantization override keys
+        self.assertEqual(
+            _canonicalize_module_path("language_model.model.layers.0.self_attn.q_proj"),
+            "model.language_model.layers.0.self_attn.q_proj",
+        )
+        self.assertEqual(
+            _canonicalize_module_path("model.embed_tokens"),
+            "model.language_model.embed_tokens",
+        )
+        self.assertEqual(_canonicalize_module_path("language_model.lm_head"), "lm_head")
+
+        # #16: permuted full_argmax breaks exact ties by smallest original token ID
+        head = FRSpecLMHead.__new__(FRSpecLMHead)
+        head._tables = type("T", (), {"perm_to_orig_mx": mx.array([1, 0, 2, 3], dtype=mx.int32)})()
+        head.raw_logits = lambda _h: mx.array([[[5.0, 5.0, 0.0, -1.0]]], dtype=mx.bfloat16)
+        best = head.full_argmax(mx.zeros((1, 1, 4), dtype=mx.bfloat16))
+        mx.eval(best)
+        self.assertEqual(int(best.item()), 0)
+
+        # #2, #7, #15: DenseServeEngine context limit, non-MTP multi-token decode, and temp > 0 sampling
+        class _FakeTok:
+            eos_token_id = 99
+            def apply_chat_template(self, msgs, **_kw):
+                return " ".join(m.get("content", "") for m in msgs)
+            def encode(self, text, add_special_tokens=False):
+                return [10 + (i % 5) for i, _ in enumerate(text.split())]
+            def decode(self, ids):
+                return " ".join(f"w{i}" for i in ids)
+
+        class _FakeReplay:
+            def wait_rollback(self) -> None:
+                pass
+
+        class _FakeRT:
+            def __init__(self) -> None:
+                self._eos_ids = {99}
+                self.mtp = None
+                self.kv_bits = 4
+                self.fr_spec = None
+                self.dynamic_fr_spec = False
+                self.replay_ssm = _FakeReplay()
+                self._last_prefill_hidden = (mx.zeros((1, 1, 4)), mx.zeros((1, 1, 4)))
+                self.step = 0
+                self.model = type("M", (), {
+                    "model": type("Inner", (), {"language_model": type("LM", (), {"embed_tokens": lambda self, x: x})()})(),
+                    "lm_head": lambda self, _h: mx.array([[[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]]], dtype=mx.float32),
+                })()
+
+            def make_cache(self):
+                return []
+
+            def prefill(self, _ids, **_kw):
+                logits = mx.array([[[0.0, 5.0, 0.0, 0.0, 0.0, 0.0]]], dtype=mx.float32)
+                return logits, [], {"prefill_seconds": 0.01}
+
+            def forward_with_hidden_argmax(self, _x, _cache):
+                self.step += 1
+                tok_id = min(2 + self.step, 5)
+                return mx.array([[tok_id]], dtype=mx.int32), None, None
+
+            def forward_with_hidden(self, _x, _cache):
+                self.step += 1
+                # Flat logits across tokens 1..5 so stochastic sampling produces varied draws
+                logits = mx.array([[[ -1e9, 2.0, 2.0, 2.0, 2.0, 2.0 ]]], dtype=mx.float32)
+                return logits, None, None
+
+        eng = DenseServeEngine.__new__(DenseServeEngine)
+        eng.runtime = _FakeRT()
+        eng.tokenizer = _FakeTok()
+        eng.p = _DenseProfile(Path("/tmp/fake"), name="qwen38-27b", context=10)
+        eng.strategy = "exact"
+        eng.prefix_cache = None
+        eng.tool_start = "<tool_call>"
+        eng.started = time.time()
+        eng.last_request = None
+        eng.requests = 0
+
+        # #7: Reject prompt >= context
+        with self.assertRaises(ValueError):
+            eng.complete([{"role": "user", "content": " ".join(["a"] * 12)}], max_tokens=4)
+
+        # #2: Non-MTP fallback must decode all 5 requested tokens (not stop after token #2!)
+        res = eng.complete([{"role": "user", "content": "hi there"}], max_tokens=5, temperature=0.0)
+        self.assertEqual(res["usage"]["completion_tokens"], 5)
+
+        # #15: Nonzero temperature honors sampling (seeded deterministic)
+        r_a = eng.complete([{"role": "user", "content": "hi"}], max_tokens=6, temperature=1.0, top_p=0.95, seed=42)
+        r_b = eng.complete([{"role": "user", "content": "hi"}], max_tokens=6, temperature=1.0, top_p=0.95, seed=42)
+        self.assertEqual(r_a["content"], r_b["content"])
+        self.assertEqual(r_a["usage"]["completion_tokens"], 6)
+
 
 # ---------------------------------------------------------------------------
 # Part B: Synthetic 4-Layer Qwen3.5 Champion A2 E2E Parity Tests

@@ -102,11 +102,15 @@ class TestQwen4FastPortable(unittest.TestCase):
         self.assertTrue(hasattr(q4f, "Qwen4FastRuntime"))
 
     def test_profiles_default_top4_untouched_and_strategies_registered(self) -> None:
-        from nvspool.profile import STRATEGIES, format_models_help, resolve
+        from nvspool.profile import ACCELERATED_STRATEGIES, STRATEGIES, format_models_help, resolve
 
-        all_q4_tags = ("exact", "top6", "top4", "top2", "fill71", "top4fast", "exactfast", "exactfast-mtp", "turbo")
-        for tag in all_q4_tags:
+        std_q4_tags = ("exact", "top6", "top4", "top2", "fill71")
+        accel_q4_tags = ("turbo", "top4fast", "exactfast", "exactfast-mtp")
+        for tag in std_q4_tags:
             self.assertIn(tag, STRATEGIES)
+        for tag in accel_q4_tags:
+            self.assertIn(tag, ACCELERATED_STRATEGIES)
+            self.assertNotIn(tag, STRATEGIES)
 
         # Default qwen4-35b profile MUST remain top4 @ 10 GB (cap=71)
         p_def = resolve("qwen4-35b")
@@ -114,10 +118,17 @@ class TestQwen4FastPortable(unittest.TestCase):
         self.assertEqual(p_def.ram_gb, 10)
         self.assertEqual(p_def.cap, 71)
         self.assertFalse(p_def.thinking)
+        self.assertEqual(p_def.strategies, std_q4_tags)
+        self.assertEqual(p_def.accelerated_strategies, accel_q4_tags)
 
-        for tag in all_q4_tags:
+        for tag in std_q4_tags:
             p_tag = resolve(f"qwen4-35b:{tag}")
             self.assertEqual(p_tag.strategy, tag)
+
+        # Standard profile resolve rejects accelerated-only tags (prevents Policy crash)
+        for tag in accel_q4_tags:
+            with self.assertRaises(ValueError):
+                resolve(f"qwen4-35b:{tag}")
 
         short_help = format_models_help(show_all=False)
         self.assertIn("qwen4-35b:turbo", short_help)
@@ -456,6 +467,96 @@ class TestQwen4FastPortable(unittest.TestCase):
         self.assertEqual(t1, t2)
         self.assertEqual(sample_from_logits(logits, temperature=0.0), int(np.argmax(logits)))
 
+    def test_pr18_review_regressions_qwen4_and_routing(self) -> None:
+        import nvspool.__main__ as nv_main
+        from nvspool.qwen4_fast.cli import (
+            ALL_PRESET_CHOICES,
+            Qwen4WebEngine,
+            _inject_omitted_thinking_defaults,
+            _MainThreadWorker,
+        )
+        from nvspool.qwen4_fast.mtp_fetch import _http_range
+        from nvspool.qwen4_fast.prefix_cache import compute_model_fingerprint
+        from nvspool.qwen4_fast.runtime import Qwen4FastRuntime
+
+        # #1: Qwen4FastRuntime.begin_token(pos, batch_size=6) works against 1-arg Runtime.begin_token
+        seen_pos: list[int] = []
+        with mock.patch("nvspool.core.Runtime.begin_token", new=lambda _self, pos: seen_pos.append(pos)):
+            Qwen4FastRuntime._SUPER_BEGIN_TOKEN_ACCEPTS_BATCH_SIZE = None
+            dummy_rt = Qwen4FastRuntime.__new__(Qwen4FastRuntime)
+            dummy_rt.begin_token(42, batch_size=6)
+            self.assertEqual(seen_pos, [42])
+            Qwen4FastRuntime._SUPER_BEGIN_TOKEN_ACCEPTS_BATCH_SIZE = None
+
+        # #4: Range download rejects HTTP 200 and bad Content-Range, accepts HTTP 206
+        class _FakeResp:
+            def __init__(self, status: int, content_range: str, data: bytes) -> None:
+                self.status = status
+                self.headers = {"Content-Range": content_range}
+                self._data = data
+                self._pos = 0
+            def read(self, n: int) -> bytes:
+                out = self._data[self._pos : self._pos + n]
+                self._pos += len(out)
+                return out
+            def __enter__(self):
+                return self
+            def __exit__(self, *_a):
+                return False
+
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp(200, "", b"abcd")):
+            with self.assertRaises(IOError):
+                _http_range("https://example.invalid/x", 10, 13, retries=1, log=lambda _m: None)
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp(206, "bytes 0-3/100", b"abcd")):
+            with self.assertRaises(IOError):
+                _http_range("https://example.invalid/x", 10, 13, retries=1, log=lambda _m: None)
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp(206, "bytes 10-13/100", b"abcd")):
+            self.assertEqual(_http_range("https://example.invalid/x", 10, 13, retries=1, log=lambda _m: None), b"abcd")
+
+        # #5: Prefix-cache fingerprint includes manifest checksums (different checkpoints never collide)
+        with tempfile.TemporaryDirectory() as td:
+            d1, d2 = Path(td) / "s1", Path(td) / "s2"
+            d1.mkdir(); d2.mkdir()
+            (d1 / "config.json").write_text('{"model_type":"qwen4_exp"}', encoding="utf-8")
+            (d2 / "config.json").write_text('{"model_type":"qwen4_exp"}', encoding="utf-8")
+            (d1 / "manifest.json").write_text('{"sha256":"aaa"}', encoding="utf-8")
+            (d2 / "manifest.json").write_text('{"sha256":"bbb"}', encoding="utf-8")
+            self.assertNotEqual(compute_model_fingerprint(d1), compute_model_fingerprint(d2))
+
+        # #9 & #10: Routing forwards --help and resolves --storage shared
+        self.assertEqual(nv_main._route_app_or_serve("app", ["qwen4-35b:turbo", "--help"]), ("qwen4-fast", ["--help"]))
+        self.assertEqual(nv_main._route_app_or_serve("serve", ["qwen38-27b", "-h"]), ("dense", ["serve", "--help"]))
+        routed_shared = nv_main._route_app_or_serve("serve", ["qwen4-35b:turbo", "--storage", "shared"])
+        self.assertIsNotNone(routed_shared)
+        assert routed_shared is not None
+        self.assertEqual(routed_shared[0], "qwen4-fast")
+        self.assertIn("--store-dir", routed_shared[1])
+        sd_idx = routed_shared[1].index("--store-dir")
+        self.assertTrue(routed_shared[1][sd_idx + 1].endswith("-shared"))
+
+        # #11: nvspool run qwen4-35b:turbo exits with actionable message instead of Policy crash
+        with self.assertRaises(SystemExit) as ctx_run:
+            nv_main.main(["run", "qwen4-35b:turbo"])
+        self.assertIn("nvspool app qwen4-35b:turbo", str(ctx_run.exception))
+
+        # #12 & #13: available() exposes exactfast/exactfast-mtp aliases & explicit temperature=0 stays greedy
+        eng = Qwen4WebEngine(
+            store_dir=Path("/tmp/nonexistent-store"),
+            mtp_weights_path=None,
+            initial_preset="turbo",
+            context=16,
+            lazy_load=True,
+        )
+        worker = _MainThreadWorker(eng)
+        avail = worker.available()["qwen4-35b"]
+        for alias in ALL_PRESET_CHOICES:
+            self.assertIn(alias, avail["strategies"])
+        self.assertEqual(_inject_omitted_thinking_defaults({"thinking": True, "temperature": 0}, eng)["temperature"], 0)
+        self.assertAlmostEqual(
+            _inject_omitted_thinking_defaults({"thinking": True}, eng)["temperature"],
+            eng.thinking_temp,
+        )
+
     def test_main_routing_and_models_all_flag(self) -> None:
         from nvspool import __main__ as nv_main
         from nvspool.profile import home
@@ -470,7 +571,7 @@ class TestQwen4FastPortable(unittest.TestCase):
                 "serve",
                 ["--host", "0.0.0.0", "qwen4-35b:exactfast-mtp", "--store-dir", "/tmp/q4", "--mtp-weights", "/tmp/m"],
             ),
-            ("qwen4-fast", ["--preset", "exactfast-mtp", "--host", "0.0.0.0", "--store-dir", "/tmp/q4", "--mtp-weights", "/tmp/m"]),
+            ("qwen4-fast", ["--preset", "exactfast-mtp", "--host", "0.0.0.0", "--mtp-weights", "/tmp/m", "--store-dir", "/tmp/q4"]),
         )
         self.assertEqual(
             nv_main._route_app_or_serve("app", ["qwen4-35b:top4fast", "--dry-run"]),

@@ -551,15 +551,12 @@ class Qwen4WebEngine:
         cap_tokens = int(max_tokens) if max_tokens is not None else (8192 if enable_thinking else 4096)
 
         # Sampling resolution:
-        # - Thinking ON with omitted/default Web UI (temp=0.0, top_p=1.0, seed=0) -> Qwen4 thinking default (0.6, 0.95)
-        # - Thinking OFF with omitted -> greedy (0.0, 1.0)
-        # - Explicit temperature slider > 0 or explicit deterministic (temp=0.0, seed!=0) -> honored verbatim
+        # - Omitted temperature (None) + thinking ON -> Qwen4 thinking default (0.6, 0.95)
+        # - Omitted temperature (None) + thinking OFF -> greedy (0.0, 1.0)
+        # - Explicit temperature (including 0.0 for greedy) -> honored verbatim
         if temperature is None:
             eff_temp = self.thinking_temp if enable_thinking else 0.0
             eff_top_p = (self.thinking_top_p if enable_thinking else 1.0) if top_p is None else float(top_p)
-        elif enable_thinking and float(temperature) == 0.0 and (top_p is None or float(top_p) == 1.0) and int(seed) == 0:
-            eff_temp = self.thinking_temp
-            eff_top_p = self.thinking_top_p
         else:
             eff_temp = max(0.0, float(temperature))
             eff_top_p = 1.0 if top_p is None else float(top_p)
@@ -576,6 +573,14 @@ class Qwen4WebEngine:
             reasoning_effort=effort_level,
             tools=tools,
         )
+        if not prompt_ids:
+            raise ValueError("Formatted prompt encoded to 0 tokens")
+        ctx_limit = int(self.p.context)
+        if len(prompt_ids) >= ctx_limit:
+            raise ValueError(
+                f"Prompt length ({len(prompt_ids)} tokens) exceeds configured context limit ({ctx_limit})"
+            )
+        cap_tokens = min(cap_tokens, ctx_limit - len(prompt_ids))
         eos = rt._eos_ids()
 
         rt.begin_request(len(prompt_ids))
@@ -917,7 +922,7 @@ class _MainThreadWorker:
                 "store": str(p.packed),
                 "storage": "fast",
                 "default_strategy": DEFAULT_PRESET,
-                "strategies": list(PRESET_ORDER),
+                "strategies": list(ALL_PRESET_CHOICES),
                 "model_names": p.model_names(),
                 "ram_gb": p.ram_gb,
                 "tiers": sorted(p.tiers),
@@ -977,13 +982,53 @@ class _MainThreadWorker:
                     target_model = args.pop("_target_model", None)
                     if target_model and not args.get("strategy"):
                         args["strategy"] = _resolve_preset_name(target_model, self.engine.strategy)
-                    args.pop("_web", None)
-                    args.pop("_web_mode", None)
-                    args.pop("_web_config", None)
+                    use_web = bool(args.pop("_web", False))
+                    web_mode = args.pop("_web_mode", "quick")
+                    web_config = args.pop("_web_config", None)
                     args["on_text"] = lambda t: job.emit(("text", t))
                     args["on_reasoning"] = lambda t: job.emit(("reasoning", t))
                     args["stop"] = job.cancel.is_set
-                    job.emit(("result", self.engine.complete(**args)))
+                    if use_web:
+                        from nvspool.web import WebResearchPipeline, load_config
+
+                        cfg = web_config if web_config is not None else load_config()
+                        pipeline = WebResearchPipeline(self.engine.complete)
+                        res = pipeline.run(
+                            args["messages"],
+                            cfg,
+                            mode=web_mode,
+                            strategy=args.get("strategy"),
+                            max_tokens=args.get("max_tokens"),
+                            temperature=args.get("temperature", 0.0),
+                            top_p=args.get("top_p", 1.0),
+                            seed=args.get("seed", 0),
+                            thinking=args.get("thinking"),
+                            reasoning_effort=args.get("reasoning_effort"),
+                            stop_strings=args.get("stop_strings"),
+                            on_text=args["on_text"],
+                            on_reasoning=args["on_reasoning"],
+                            on_status=lambda s: job.emit(("status", s)),
+                            on_sources=lambda s: job.emit(("sources", s)),
+                            stop=args["stop"],
+                        )
+                        job.emit(
+                            (
+                                "result",
+                                {
+                                    "content": res.content,
+                                    "reasoning": res.reasoning,
+                                    "tool_texts": [],
+                                    "finish_reason": res.finish_reason,
+                                    "usage": res.usage,
+                                    "stats": res.stats
+                                    or {"model": f"{self.engine.p.name}:{self.engine.strategy}"},
+                                    "sources": [s.to_dict() for s in res.sources],
+                                    "queries": res.queries,
+                                },
+                            )
+                        )
+                    else:
+                        job.emit(("result", self.engine.complete(**args)))
             except Exception as exc:
                 traceback.print_exc(file=sys.stderr)
                 job.emit(("error", exc))
@@ -995,6 +1040,70 @@ class _MainThreadWorker:
                 except Exception:
                     pass
                 job.emit(nvspool_serve.DONE)
+
+
+def _inject_omitted_thinking_defaults(body: dict[str, Any], engine: Qwen4WebEngine) -> dict[str, Any]:
+    """Fill Qwen4 thinking temperature/top_p defaults ONLY when omitted from an API payload.
+
+    Explicit ``temperature: 0`` is preserved verbatim as greedy decoding.
+    """
+    enable_thinking, _ = resolve_thinking_and_effort(body.get("thinking"), body.get("reasoning_effort"))
+    if not enable_thinking:
+        return body
+    if "temperature" in body and body["temperature"] is not None:
+        return body
+    out = dict(body)
+    out["temperature"] = float(engine.thinking_temp)
+    if "top_p" not in out or out["top_p"] is None:
+        out["top_p"] = float(engine.thinking_top_p)
+    return out
+
+
+def _create_qwen4_app(worker: _MainThreadWorker) -> Any:
+    """Create the FastAPI app with middleware that preserves explicit ``temperature: 0``."""
+    app = nvspool_serve.create_app(worker)
+
+    class _ThinkingDefaultsMiddleware:
+        def __init__(self, inner: Any) -> None:
+            self.inner = inner
+
+        async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+            if (
+                scope.get("type") == "http"
+                and scope.get("method") == "POST"
+                and scope.get("path") == "/v1/chat/completions"
+            ):
+                chunks: list[bytes] = []
+                while True:
+                    msg = await receive()
+                    chunks.append(msg.get("body", b""))
+                    if not msg.get("more_body", False):
+                        break
+                raw = b"".join(chunks)
+                patched = raw
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                    if isinstance(parsed, dict):
+                        updated = _inject_omitted_thinking_defaults(parsed, worker.engine)
+                        if updated is not parsed:
+                            patched = json.dumps(updated).encode("utf-8")
+                except Exception:
+                    pass
+                delivered = False
+
+                async def _replay_receive() -> dict[str, Any]:
+                    nonlocal delivered
+                    if not delivered:
+                        delivered = True
+                        return {"type": "http.request", "body": patched, "more_body": False}
+                    return {"type": "http.disconnect"}
+
+                await self.inner(scope, _replay_receive, send)
+                return
+            await self.inner(scope, receive, send)
+
+    app.add_middleware(_ThinkingDefaultsMiddleware)
+    return app
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1097,7 +1206,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             lazy_load=True,
         )
         worker = _MainThreadWorker(engine)
-        app = nvspool_serve.create_app(worker)
+        app = _create_qwen4_app(worker)
         avail = worker.available()
         model_names = avail[MODEL_BASE_NAME]["model_names"]
         assert model_names == [f"{MODEL_BASE_NAME}:{p}" for p in PRESET_ORDER], model_names
@@ -1152,7 +1261,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
 
     worker = _MainThreadWorker(engine)
-    app = nvspool_serve.create_app(worker)
+    app = _create_qwen4_app(worker)
     config = uvicorn.Config(app, host=args.host, port=args.port, log_level="warning")
     server = uvicorn.Server(config)
     server.install_signal_handlers = lambda: None  # type: ignore[method-assign]

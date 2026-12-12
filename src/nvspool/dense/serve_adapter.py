@@ -28,6 +28,7 @@ import traceback
 from typing import Any, Callable, Optional
 
 import mlx.core as mx
+import numpy as np
 
 from nvspool import serve as nvspool_serve
 from nvspool import sysmem
@@ -222,6 +223,35 @@ class _ThinkStreamSplitter:
         return reasoning_final, content_final
 
 
+def _sample_from_logits_1d(
+    logits_1d: mx.array,
+    temperature: float,
+    top_p: float,
+    rng: np.random.Generator,
+) -> int:
+    """Sample a single token ID from 1-D logits with temperature + nucleus (top-p) filtering."""
+    arr = np.asarray(logits_1d.astype(mx.float32), dtype=np.float64)
+    scaled = arr / max(float(temperature), 1e-6)
+    scaled -= np.max(scaled)
+    probs = np.exp(scaled)
+    total = float(probs.sum())
+    if not np.isfinite(total) or total <= 0.0:
+        return int(np.argmax(arr))
+    probs /= total
+    p_cut = float(top_p)
+    if 0.0 < p_cut < 1.0:
+        order = np.argsort(probs)[::-1]
+        sorted_p = probs[order]
+        cdf = np.cumsum(sorted_p)
+        keep = int(np.searchsorted(cdf, p_cut, side="left")) + 1
+        keep = max(1, min(keep, len(order)))
+        kept_idx = order[:keep]
+        kept_p = sorted_p[:keep]
+        kept_p = kept_p / float(kept_p.sum())
+        return int(rng.choice(kept_idx, p=kept_p))
+    return int(rng.choice(len(probs), p=probs))
+
+
 class DenseServeEngine:
     """``nvspool.serve``-compatible engine wrapping ``DenseRuntime`` (executes on main MLX thread)."""
 
@@ -354,12 +384,17 @@ class DenseServeEngine:
         on_reasoning: Optional[Callable[[str], None]] = None,
         stop: Optional[Callable[[], bool]] = None,
     ) -> dict[str, Any]:
-        del strategy, temperature, top_p, seed
+        del strategy
         rt = self.runtime
         tok = self.tokenizer
         enable_thinking = True if thinking is None else bool(thinking)
         if reasoning_effort == "none":
             enable_thinking = False
+        eff_temp = max(0.0, float(temperature or 0.0))
+        eff_top_p = 1.0 if top_p is None else float(top_p)
+        if not (0.0 < eff_top_p <= 1.0):
+            raise ValueError(f"top_p must be in (0, 1], got {eff_top_p!r}")
+        rng = np.random.default_rng(int(seed) if int(seed or 0) != 0 else None) if eff_temp > 0.0 else None
         cap = int(max_tokens) if max_tokens is not None else 4096
 
         prompt_ids, prompt_ends_in_think = self._format_messages(
@@ -367,6 +402,12 @@ class DenseServeEngine:
         )
         if not prompt_ids:
             raise ValueError("Formatted prompt encoded to 0 tokens")
+        ctx_limit = int(self.p.context)
+        if len(prompt_ids) >= ctx_limit:
+            raise ValueError(
+                f"Prompt length ({len(prompt_ids)} tokens) exceeds configured context limit ({ctx_limit})"
+            )
+        cap = min(cap, ctx_limit - len(prompt_ids))
         eos = set(rt._eos_ids)
 
         cache = rt.make_cache()
@@ -398,13 +439,24 @@ class DenseServeEngine:
                 prev_hidden=prev_hidden,
             )
             h_pre_last, h_post_last = rt._last_prefill_hidden
-            first_tok = int(mx.argmax(last_logits[0, -1]).item())
+            greedy_first_tok = int(mx.argmax(last_logits[0, -1]).item())
+            if eff_temp > 0.0 and rng is not None:
+                mx.eval(last_logits)
+                first_tok = _sample_from_logits_1d(last_logits[0, -1], eff_temp, eff_top_p, rng)
+            else:
+                first_tok = greedy_first_tok
             prefill_s = float(prefill_stats["prefill_seconds"]) + restore_s
             prefill_tok_s = len(suffix_ids) / max(float(prefill_stats["prefill_seconds"]), 1e-9)
         else:
             assert prev_hidden is not None and first_tok_override is not None
             h_pre_last, h_post_last = prev_hidden
-            first_tok = int(first_tok_override)
+            greedy_first_tok = int(first_tok_override)
+            if eff_temp > 0.0 and rng is not None:
+                restored_logits = rt.model.lm_head(h_post_last)
+                mx.eval(restored_logits)
+                first_tok = _sample_from_logits_1d(restored_logits[0, -1], eff_temp, eff_top_p, rng)
+            else:
+                first_tok = greedy_first_tok
             prefill_s = restore_s
             prefill_tok_s = len(prompt_ids) / max(restore_s, 1e-9)
 
@@ -415,7 +467,7 @@ class DenseServeEngine:
                     cache,
                     mtp_cache=mtp_cache,
                     last_hidden=(h_pre_last, h_post_last),
-                    next_token_id=first_tok,
+                    next_token_id=greedy_first_tok,
                     gdn_dtype="fp32",
                     async_write=True,
                 )
@@ -454,18 +506,37 @@ class DenseServeEngine:
                         break
                     remaining = cap - len(generated)
                     d = min(5, remaining - 1)
-                    if d <= 0 or rt.mtp is None or mtp_cache is None:
+                    if eff_temp > 0.0 or d <= 0 or rt.mtp is None or mtp_cache is None:
                         rt.replay_ssm.wait_rollback()
-                        preds_mx, _, _ = rt.forward_with_hidden_argmax(
-                            mx.array([[cur_tok]], dtype=mx.int32), cache
-                        )
-                        mx.eval(preds_mx)
-                        nxt = int(preds_mx[0, -1].item())
+                        if eff_temp > 0.0 and rng is not None:
+                            step_logits, _, _ = rt.forward_with_hidden(
+                                mx.array([[cur_tok]], dtype=mx.int32), cache
+                            )
+                            mx.eval(step_logits)
+                            nxt = _sample_from_logits_1d(step_logits[0, -1], eff_temp, eff_top_p, rng)
+                        else:
+                            preds_mx, _, _ = rt.forward_with_hidden_argmax(
+                                mx.array([[cur_tok]], dtype=mx.int32), cache
+                            )
+                            mx.eval(preds_mx)
+                            nxt = int(preds_mx[0, -1].item())
                         if nxt in eos:
                             break
                         generated.append(nxt)
-                        splitter.update(tok.decode(generated))
-                        break
+                        cur_tok = nxt
+                        full_decoded = tok.decode(generated)
+                        if stop_strings and any(s in full_decoded for s in stop_strings):
+                            for s in stop_strings:
+                                pos = full_decoded.find(s)
+                                if pos != -1:
+                                    full_decoded = full_decoded[:pos]
+                                    break
+                            splitter.update(full_decoded)
+                            break
+                        splitter.update(full_decoded)
+                        if len(generated) >= cap:
+                            break
+                        continue
 
                     eff_max_d = min(rt.max_draft_depth, remaining - 1) if rt.adaptive_mtp else d
                     st = mtp_draft_and_verify_step(

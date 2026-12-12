@@ -25,9 +25,10 @@ def model_dir(value):
     """A profile's `packed` value: absolute (or ~) paths as given, relative ones under home()."""
     p = Path(value).expanduser()
     return str(p if p.is_absolute() else home() / p)
-# every strategy tag any profile may offer; a profile lists its own in `strategies`.
+# every strategy tag any profile may offer on the standard MoE engine; a profile lists its own in `strategies`.
 # topN reads the router's top N picks (Qwen and Gemma pick 8; GLM picks 4, so it offers top2).
-STRATEGIES = ("exact", "top6", "top4", "top2", "fill71", "top4fast", "exactfast", "exactfast-mtp", "turbo")
+STRATEGIES = ("exact", "top6", "top4", "top2", "fill71")
+ACCELERATED_STRATEGIES = ("turbo", "top4fast", "exactfast", "exactfast-mtp")
 TIER_CAP = {10: 71, 15: 136}      # Qwen3.6-35B-A3B; the default for profiles without `tiers`
 
 
@@ -87,6 +88,7 @@ class Profile:
     ram_gb: int = 10               # the tier this profile resolved to (None when cap was given directly)
     tiers: dict = field(default_factory=lambda: dict(TIER_CAP))
     strategies: tuple = ("exact", "top6", "top4", "fill71")
+    accelerated_strategies: tuple = ()
     repo: str = ""                 # default Hugging Face repo for `nvspool pull`
     size_gb: float = 0.0           # approximate 4-bit download size for disk preflight
     model_types: tuple = ()        # config.json model_type values for local discovery
@@ -109,10 +111,14 @@ def format_models_help(profiles=PROFILES, *, show_all=False):
         tiers = ", ".join(f"{gb} GB" for gb in sorted(p.tiers))
         if show_all:
             strats = ", ".join(f"{s} (default)" if s == p.strategy else s for s in p.strategies)
-            lines.append(f"  {name:14s}  tiers: {tiers:16s}  strategies: {strats}")
+            if p.accelerated_strategies:
+                accel = ", ".join(p.accelerated_strategies)
+                lines.append(f"  {name:14s}  tiers: {tiers:16s}  strategies: {strats}  |  accelerated: {accel}")
+            else:
+                lines.append(f"  {name:14s}  tiers: {tiers:16s}  strategies: {strats}")
         else:
             modes = [f"{name} (<10 GB default)"]
-            if "turbo" in p.strategies:
+            if "turbo" in p.accelerated_strategies:
                 modes.append(f"{name}:turbo (~20 GB, MTP)")
             lines.append(f"  {name:14s}  tiers: {tiers:16s}  modes: {', '.join(modes)}")
     lines.append(f"  {'qwen38-27b':14s}  tiers: {'16–18 GB (128k)':16s}  modes: qwen38-27b (lossless dense default)")
@@ -172,6 +178,10 @@ def resolve(model, cap=None, path=None, strategy=None, profiles=PROFILES, ram_gb
     bad = [x for x in strategies if x not in STRATEGIES]
     if bad:
         raise SystemExit(f"profile {name!r}: unknown strategies {bad}")
+    accelerated_strategies = tuple(t.pop("accelerated_strategies", ()))
+    bad_accel = [x for x in accelerated_strategies if x not in ACCELERATED_STRATEGIES]
+    if bad_accel:
+        raise SystemExit(f"profile {name!r}: unknown accelerated_strategies {bad_accel}")
     prof_cap, prof_ram = t.pop("cap", None), t.pop("ram_gb", 10)
     ram = None
     if cap is None:
@@ -199,4 +209,4 @@ def resolve(model, cap=None, path=None, strategy=None, profiles=PROFILES, ram_gb
     if context is not None:
         known["context"] = validate_context(context)
     return Profile(name=name, strategy=s, cap=cap, path=p, extra=t, ram_gb=ram, tiers=tiers,
-                   strategies=strategies, **known)
+                   strategies=strategies, accelerated_strategies=accelerated_strategies, **known)

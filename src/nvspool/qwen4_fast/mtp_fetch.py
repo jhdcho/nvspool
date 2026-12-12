@@ -56,6 +56,19 @@ def _http_range(
                 },
             )
             with urllib.request.urlopen(req, timeout=180) as r:
+                status = getattr(r, "status", None)
+                if status is None:
+                    status = r.getcode()
+                if status != 206:
+                    raise IOError(
+                        f"Range request expected HTTP 206 Partial Content, got HTTP {status} for bytes={start}-{end}"
+                    )
+                content_range = r.headers.get("Content-Range", "")
+                expected_prefix = f"bytes {start}-{end}/"
+                if not content_range.lower().startswith(expected_prefix):
+                    raise IOError(
+                        f"Range request Content-Range mismatch: got {content_range!r}, expected prefix {expected_prefix!r}"
+                    )
                 buf = bytearray()
                 while len(buf) < expected:
                     chunk = r.read(min(8 * 1024 * 1024, expected - len(buf)))

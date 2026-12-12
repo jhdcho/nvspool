@@ -519,10 +519,18 @@ class FRSpecLMHead(nn.Module):
         return int(tok_mx.item()), float(prob_mx.item())
 
     def full_argmax(self, h: mx.array) -> mx.array:
-        """Exact full-vocabulary argmax mapped to original token IDs (zero ``[S, V]`` gather)."""
+        """Exact full-vocabulary argmax mapped to original token IDs (zero ``[S, V]`` gather).
+
+        Breaks exact BF16 logit ties by choosing the smallest original token ID,
+        matching ``mx.argmax(orig_logits, axis=-1)`` bit-for-bit.
+        """
         raw = self.raw_logits(h)
-        perm_idx = mx.argmax(raw, axis=-1)
-        return self._tables.perm_to_orig_mx[perm_idx]
+        max_val = mx.max(raw, axis=-1, keepdims=True)
+        is_max = raw == max_val
+        vocab = int(self._tables.perm_to_orig_mx.shape[0])
+        sentinel = mx.array(vocab, dtype=self._tables.perm_to_orig_mx.dtype)
+        orig_ids = mx.where(is_max, self._tables.perm_to_orig_mx, sentinel)
+        return mx.min(orig_ids, axis=-1)
 
     def full_logits_orig(self, h: mx.array) -> mx.array:
         """Full vocabulary logits restored to original vocabulary order (0.0 diff vs stock)."""

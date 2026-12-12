@@ -69,6 +69,20 @@ def _canonicalize_key(raw_key: str) -> str | None:
     return k
 
 
+def _canonicalize_module_path(raw_path: str) -> str:
+    """Map raw per-module quantization override keys to canonical module paths."""
+    k = raw_path
+    if k.startswith("language_model.model."):
+        return "model.language_model." + k[len("language_model.model.") :]
+    if k == "language_model.lm_head":
+        return "lm_head"
+    if k.startswith("language_model."):
+        return k[len("language_model.") :]
+    if k == "model.embed_tokens" or k == "model.norm" or k.startswith(("model.layers.", "model.embed_tokens.", "model.norm.")):
+        return "model.language_model." + k[len("model.") :]
+    return k
+
+
 class _SourceCheckpointIndex:
     """Header-only index over a read-only safetensors checkpoint (single-file or sharded)."""
 
@@ -87,6 +101,11 @@ class _SourceCheckpointIndex:
         self.default_bits = int(self.quant_cfg.get("bits", 4))
         self.default_group_size = int(self.quant_cfg.get("group_size", 64))
         self.default_mode = str(self.quant_cfg.get("mode", "affine"))
+        self._canon_quant_overrides: dict[str, dict[str, Any]] = {}
+        for qk, qv in self.quant_cfg.items():
+            if isinstance(qv, dict):
+                self._canon_quant_overrides[qk] = qv
+                self._canon_quant_overrides[_canonicalize_module_path(qk)] = qv
         self.num_layers = int(self.text_config["num_hidden_layers"])
         self.hidden_size = int(self.text_config["hidden_size"])
         self.vocab_size = int(self.text_config["vocab_size"])
@@ -153,7 +172,9 @@ class _SourceCheckpointIndex:
 
     def quant_spec_for(self, mod_path: str) -> tuple[int, int, str]:
         """Resolve per-module quantization overrides (if present in config.json) or defaults."""
-        overrides = self.quant_cfg.get(mod_path)
+        overrides = self._canon_quant_overrides.get(mod_path) or self._canon_quant_overrides.get(
+            _canonicalize_module_path(mod_path)
+        )
         if isinstance(overrides, dict):
             return (
                 int(overrides.get("bits", self.default_bits)),
