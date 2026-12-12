@@ -34,6 +34,11 @@ import importlib
 import mlx.core as mx
 from mlx_lm.models import gemma4_text, glm4_moe_lite, qwen3_next
 
+try:
+    from mlx_lm.layers.attention import quantized_scaled_dot_product_attention as _QUANT_SDPA
+except ImportError:
+    from mlx_lm.models.base import quantized_scaled_dot_product_attention as _QUANT_SDPA
+
 
 def _layers_mod(pkg):
     """mlx-lm >=0.32 (#2082) moved layer definitions into <model>.layers; fall back to <model>."""
@@ -51,6 +56,7 @@ _STOCK_GEMMA = getattr(_GEMMA_MOD, "scaled_dot_product_attention", None)
 _STOCK_GLM_CALL = getattr(getattr(_GLM_MOD, "Glm4MoeLiteAttention", None), "__call__", None)
 STATE = {"budget": None, "calls": 0, "blocked_calls": 0, "blocks": 0}
 BYTES_PER_SCORE = 4          # sizing assumption, above the 1.6-1.8 B measured for the kernel alone
+QUANT_BYTES_PER_SCORE = 12   # qmm + mx.where + fp32 softmax peak for QuantizedKVCache SDPA
 MIN_ROWS = 16
 
 
@@ -58,11 +64,15 @@ def blocked_sdpa(queries, keys, values, cache, scale, mask, sinks=None, _first_c
     STATE["calls"] += 1
     budget = STATE["budget"]
     B, H, Lq, D = queries.shape
-    Lk = keys.shape[2]
-    if (budget is None or Lq == 1 or sinks is not None or hasattr(cache, "bits")
-            or H * Lq * Lk * BYTES_PER_SCORE <= budget or (_first_chunk_stock and Lk <= Lq)):
+    is_quant = hasattr(cache, "bits") and isinstance(keys, tuple)
+    Lk = keys[0].shape[2] if is_quant else keys.shape[2]
+    bps = QUANT_BYTES_PER_SCORE if is_quant else BYTES_PER_SCORE
+    if (budget is None or Lq == 1 or sinks is not None
+            or B * H * Lq * Lk * bps <= budget or (_first_chunk_stock and Lk <= Lq)):
         return _STOCK(queries, keys, values, cache=cache, scale=scale, mask=mask, sinks=sinks)
-    rows = max(MIN_ROWS, budget // (H * Lk * BYTES_PER_SCORE))
+    rows = max(MIN_ROWS, budget // max(1, B * H * Lk * bps))
+    if rows >= Lq:
+        return _STOCK(queries, keys, values, cache=cache, scale=scale, mask=mask, sinks=sinks)
     off = Lk - Lq                      # queries are the last Lq positions of the keys
     outs = []
     for a in range(0, Lq, rows):
@@ -71,10 +81,19 @@ def blocked_sdpa(queries, keys, values, cache, scale, mask, sinks=None, _first_c
             end, m = off + b, mask
         elif mask is None:
             end, m = Lk, None
+        elif getattr(mask, "ndim", 0) >= 2 and mask.shape[-2] == 1:
+            end, m = Lk, mask
         else:
             end, m = Lk, mask[..., a:b, :]
-        o = mx.fast.scaled_dot_product_attention(
-            queries[:, :, a:b], keys[:, :, :end], values[:, :, :end], scale=scale, mask=m)
+        if is_quant:
+            k_sub = tuple(t[:, :, :end] for t in keys)
+            v_sub = tuple(t[:, :, :end] for t in values)
+            o = _QUANT_SDPA(
+                queries[:, :, a:b], k_sub, v_sub, scale=scale, mask=m,
+                group_size=cache.group_size, bits=cache.bits)
+        else:
+            o = mx.fast.scaled_dot_product_attention(
+                queries[:, :, a:b], keys[:, :, :end], values[:, :, :end], scale=scale, mask=m)
         mx.eval(o)                     # this block's scores are freed before the next block
         outs.append(o)
         STATE["blocks"] += 1
