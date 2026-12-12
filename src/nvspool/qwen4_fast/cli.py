@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 import mlx.core as mx
 import numpy as np
@@ -54,6 +54,36 @@ _REASONING_EFFORT_MAP: dict[str, tuple[str, bool]] = {
     "max": ("xhigh", True),
     "xhigh": ("xhigh", True),
 }
+
+
+def _earliest_stop_index(text: str, stop_strings: Optional[Sequence[str]]) -> int:
+    """Return the earliest index in ``text`` matching any non-empty stop string, or -1."""
+    if not stop_strings or not text:
+        return -1
+    earliest = -1
+    for s in stop_strings:
+        if not s:
+            continue
+        pos = text.find(s)
+        if pos != -1 and (earliest == -1 or pos < earliest):
+            earliest = pos
+    return earliest
+
+
+def _safe_stream_prefix(text: str, stop_strings: Optional[Sequence[str]]) -> str:
+    """Withhold any trailing suffix of ``text`` that is a proper prefix of a stop string."""
+    if not stop_strings or not text:
+        return text
+    hold = 0
+    for s in stop_strings:
+        if len(s) <= 1:
+            continue
+        max_k = min(len(text), len(s) - 1)
+        for k in range(max_k, hold, -1):
+            if text.endswith(s[:k]):
+                hold = k
+                break
+    return text[:-hold] if hold > 0 else text
 
 
 def resolve_default_store_dir() -> Path:
@@ -711,125 +741,122 @@ class Qwen4WebEngine:
                 if first_tok not in eos:
                     generated.append(first_tok)
                     full_decoded = inc_decoder.add_token(first_tok)
-                    splitter.update(full_decoded)
-
-                    if use_mtp and cap_tokens > 1:
-                        from nvspool.qwen4_fast.mtp_decode import qwen4_mtp_draft_and_verify_step
-
-                        embed_mod = rt._embed_module()
-                        lm_head = rt._lm_head()
-                        cur_tok = first_tok
-                        pending_catchup = None
-
-                        while len(generated) < cap_tokens:
-                            if stop is not None and stop():
-                                finish_reason = "stop"
-                                break
-                            rem = cap_tokens - len(generated)
-                            cur_d = max(1, min(int(rt.mtp_draft_depth), rem))
-
-                            def _begin_verify(n_ver: int) -> None:
-                                rt.begin_token(
-                                    len(prompt_ids) + len(generated) - 1,
-                                    batch_size=int(n_ver),
-                                )
-
-                            def _end_verify() -> None:
-                                rt.end_token()
-
-                            st = qwen4_mtp_draft_and_verify_step(
-                                last_token=cur_tok,
-                                last_residual=last_residual,
-                                cache=cache,
-                                mtp_cache=mtp_cache,
-                                mtp=rt.mtp,
-                                replay_ssm=rt.replay_ssm,
-                                model=rt.model,
-                                embed_fn=embed_mod,
-                                lm_head_or_frspec=lm_head,
-                                num_draft=cur_d,
-                                max_draft_depth=cur_d,
-                                adaptive_depth=bool(rt.enable_svip),
-                                pending_mtp_catchup=pending_catchup,
-                                async_rollback=True,
-                                begin_verify_fn=_begin_verify,
-                                end_verify_fn=_end_verify,
-                                temperature=eff_temp,
-                                top_p=eff_top_p,
-                                repetition_penalty=eff_rep_pen,
-                                recent_tokens=generated[-256:] if eff_rep_pen > 1.0 else None,
-                                rng=rng,
-                            )
-                            mtp_cycles += 1
-                            emitted = [int(t) for t in st["accepted_tokens"]]
-                            mtp_accepted_total += len(emitted)
-                            cur_tok = int(st["next_tok"])
-                            last_residual = st["last_residual"]
-                            pending_catchup = st.get("pending_mtp_catchup")
-
-                            hit_eos = False
-                            new_toks: list[int] = []
-                            for t in emitted:
-                                if t in eos:
-                                    hit_eos = True
-                                    break
-                                generated.append(t)
-                                new_toks.append(t)
-                                if len(generated) >= cap_tokens:
-                                    break
-
-                            full_decoded = inc_decoder.add_tokens(new_toks)
-                            if stop_strings and any(s in full_decoded for s in stop_strings):
-                                for s in stop_strings:
-                                    pos = full_decoded.find(s)
-                                    if pos != -1:
-                                        full_decoded = full_decoded[:pos]
-                                        break
-                                splitter.update(full_decoded)
-                                break
-
-                            splitter.update(full_decoded)
-                            if hit_eos:
-                                break
-                        else:
-                            finish_reason = "length"
+                    first_stop = _earliest_stop_index(full_decoded, stop_strings)
+                    if first_stop != -1:
+                        splitter.update(full_decoded[:first_stop])
                     else:
-                        cur_tok = first_tok
-                        for step_i in range(1, cap_tokens):
-                            if stop is not None and stop():
-                                finish_reason = "stop"
-                                break
-                            rt.begin_token(len(prompt_ids) + step_i - 1)
-                            logits = rt.model(mx.array([[cur_tok]], dtype=mx.int32), cache=cache)
-                            cur_tok = (
-                                sample_from_logits(
-                                    logits[0, -1],
+                        splitter.update(_safe_stream_prefix(full_decoded, stop_strings))
+
+                        if use_mtp and cap_tokens > 1:
+                            from nvspool.qwen4_fast.mtp_decode import qwen4_mtp_draft_and_verify_step
+
+                            embed_mod = rt._embed_module()
+                            lm_head = rt._lm_head()
+                            cur_tok = first_tok
+                            pending_catchup = None
+
+                            while len(generated) < cap_tokens:
+                                if stop is not None and stop():
+                                    finish_reason = "stop"
+                                    break
+                                rem = cap_tokens - len(generated)
+                                cur_d = max(1, min(int(rt.mtp_draft_depth), rem))
+
+                                def _begin_verify(n_ver: int) -> None:
+                                    rt.begin_token(
+                                        len(prompt_ids) + len(generated) - 1,
+                                        batch_size=int(n_ver),
+                                    )
+
+                                def _end_verify() -> None:
+                                    rt.end_token()
+
+                                st = qwen4_mtp_draft_and_verify_step(
+                                    last_token=cur_tok,
+                                    last_residual=last_residual,
+                                    cache=cache,
+                                    mtp_cache=mtp_cache,
+                                    mtp=rt.mtp,
+                                    replay_ssm=rt.replay_ssm,
+                                    model=rt.model,
+                                    embed_fn=embed_mod,
+                                    lm_head_or_frspec=lm_head,
+                                    num_draft=cur_d,
+                                    max_draft_depth=cur_d,
+                                    adaptive_depth=bool(rt.enable_svip),
+                                    pending_mtp_catchup=pending_catchup,
+                                    async_rollback=True,
+                                    begin_verify_fn=_begin_verify,
+                                    end_verify_fn=_end_verify,
                                     temperature=eff_temp,
                                     top_p=eff_top_p,
                                     repetition_penalty=eff_rep_pen,
-                                    recent_tokens=generated[-256:] if eff_rep_pen > 1.0 else None,
+                                    recent_tokens=generated[:-1][-256:] if eff_rep_pen > 1.0 else None,
+                                    rep_window=256 if eff_rep_pen > 1.0 else None,
                                     rng=rng,
                                 )
-                                if ((eff_temp > 0.0 and rng is not None) or eff_rep_pen > 1.0)
-                                else int(mx.argmax(logits[0, -1]).item())
-                            )
-                            rt.end_token()
-                            if cur_tok in eos:
-                                break
-                            generated.append(cur_tok)
-                            full_decoded = inc_decoder.add_token(cur_tok)
-                            if stop_strings and any(s in full_decoded for s in stop_strings):
-                                for s in stop_strings:
-                                    pos = full_decoded.find(s)
-                                    if pos != -1:
-                                        full_decoded = full_decoded[:pos]
+                                mtp_cycles += 1
+                                emitted = [int(t) for t in st["accepted_tokens"]]
+                                mtp_accepted_total += len(emitted)
+                                cur_tok = int(st["next_tok"])
+                                last_residual = st["last_residual"]
+                                pending_catchup = st.get("pending_mtp_catchup")
+
+                                hit_eos = False
+                                new_toks: list[int] = []
+                                for t in emitted:
+                                    if t in eos:
+                                        hit_eos = True
                                         break
-                                splitter.update(full_decoded)
-                                break
-                            splitter.update(full_decoded)
-                        else:
-                            if len(generated) >= cap_tokens:
+                                    generated.append(t)
+                                    new_toks.append(t)
+                                    if len(generated) >= cap_tokens:
+                                        break
+
+                                full_decoded = inc_decoder.add_tokens(new_toks)
+                                stop_pos = _earliest_stop_index(full_decoded, stop_strings)
+                                if stop_pos != -1:
+                                    splitter.update(full_decoded[:stop_pos])
+                                    break
+
+                                splitter.update(_safe_stream_prefix(full_decoded, stop_strings))
+                                if hit_eos:
+                                    break
+                            else:
                                 finish_reason = "length"
+                        else:
+                            cur_tok = first_tok
+                            for step_i in range(1, cap_tokens):
+                                if stop is not None and stop():
+                                    finish_reason = "stop"
+                                    break
+                                rt.begin_token(len(prompt_ids) + step_i - 1)
+                                logits = rt.model(mx.array([[cur_tok]], dtype=mx.int32), cache=cache)
+                                cur_tok = (
+                                    sample_from_logits(
+                                        logits[0, -1],
+                                        temperature=eff_temp,
+                                        top_p=eff_top_p,
+                                        repetition_penalty=eff_rep_pen,
+                                        recent_tokens=generated[-256:] if eff_rep_pen > 1.0 else None,
+                                        rng=rng,
+                                    )
+                                    if ((eff_temp > 0.0 and rng is not None) or eff_rep_pen > 1.0)
+                                    else int(mx.argmax(logits[0, -1]).item())
+                                )
+                                rt.end_token()
+                                if cur_tok in eos:
+                                    break
+                                generated.append(cur_tok)
+                                full_decoded = inc_decoder.add_token(cur_tok)
+                                stop_pos = _earliest_stop_index(full_decoded, stop_strings)
+                                if stop_pos != -1:
+                                    splitter.update(full_decoded[:stop_pos])
+                                    break
+                                splitter.update(_safe_stream_prefix(full_decoded, stop_strings))
+                            else:
+                                if len(generated) >= cap_tokens:
+                                    finish_reason = "length"
         finally:
             if use_mtp and rt.replay_ssm is not None:
                 try:
@@ -847,12 +874,9 @@ class Qwen4WebEngine:
             mx.clear_cache()
 
         final_decoded = inc_decoder.finalize() if generated else ""
-        if stop_strings:
-            for s in stop_strings:
-                pos = final_decoded.find(s)
-                if pos != -1:
-                    final_decoded = final_decoded[:pos]
-                    break
+        final_stop = _earliest_stop_index(final_decoded, stop_strings)
+        if final_stop != -1:
+            final_decoded = final_decoded[:final_stop]
         reasoning_text, raw_content = splitter.finalize(final_decoded)
 
         tool_texts: list[str] = []

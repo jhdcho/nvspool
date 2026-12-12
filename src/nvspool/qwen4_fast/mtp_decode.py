@@ -459,6 +459,7 @@ def qwen4_mtp_draft_and_verify_step(
     repetition_penalty: float = 1.0,
     presence_penalty: float = 0.0,
     recent_tokens: Optional[Sequence[int]] = None,
+    rep_window: Optional[int] = None,
     rng: Optional[np.random.Generator] = None,
     seed: Optional[int] = None,
 ) -> dict[str, Any]:
@@ -483,9 +484,18 @@ def qwen4_mtp_draft_and_verify_step(
     if use_sampling:
         gen_rng = rng if rng is not None else np.random.default_rng(seed)
 
+    win_len: Optional[int] = max(1, int(rep_window)) if rep_window is not None else None
     base_recent: list[int] = [int(t) for t in recent_tokens] if (use_penalties and recent_tokens) else []
     if use_penalties:
         base_recent.append(tok0)
+
+    def _recent_window(extra: Sequence[int] = ()) -> Optional[list[int]]:
+        if not use_penalties:
+            return None
+        seq = base_recent + list(extra) if extra else base_recent
+        if win_len is not None and len(seq) > win_len:
+            return seq[-win_len:]
+        return seq
 
     if d <= 0:
         replay_ssm.wait_rollback()
@@ -513,7 +523,7 @@ def qwen4_mtp_draft_and_verify_step(
                 top_p=p_cut,
                 repetition_penalty=rep_pen,
                 presence_penalty=pres_pen,
-                recent_tokens=base_recent if use_penalties else None,
+                recent_tokens=_recent_window(),
                 rng=gen_rng,
             )
         next_res = r_trunk[:, -1:, :]
@@ -576,7 +586,7 @@ def qwen4_mtp_draft_and_verify_step(
                 d_tok = int(tok_mx.item())
                 p_max = 1.0
         else:
-            step_recent = (base_recent + draft_tokens) if use_penalties else None
+            step_recent = _recent_window(draft_tokens)
             d_tok, p_max, q_vec = _draft_sample_probs(
                 lm_head_or_frspec,
                 y_mtp,
@@ -640,7 +650,7 @@ def qwen4_mtp_draft_and_verify_step(
             for j in range(actual_d):
                 z_j = apply_repetition_penalty(
                     z_target_all[j],
-                    base_recent + draft_tokens[:j],
+                    _recent_window(draft_tokens[:j]) or (),
                     repetition_penalty=rep_pen,
                     presence_penalty=pres_pen,
                 )
@@ -653,7 +663,7 @@ def qwen4_mtp_draft_and_verify_step(
             if next_tok < 0:
                 z_bonus = apply_repetition_penalty(
                     z_target_all[actual_d],
-                    base_recent + draft_tokens,
+                    _recent_window(draft_tokens) or (),
                     repetition_penalty=rep_pen,
                     presence_penalty=pres_pen,
                 )
@@ -666,7 +676,7 @@ def qwen4_mtp_draft_and_verify_step(
                 z_j = (
                     apply_repetition_penalty(
                         z_target_all[j],
-                        base_recent + draft_tokens[:j],
+                        _recent_window(draft_tokens[:j]) or (),
                         repetition_penalty=rep_pen,
                         presence_penalty=pres_pen,
                     )
@@ -697,7 +707,7 @@ def qwen4_mtp_draft_and_verify_step(
                 z_bonus = (
                     apply_repetition_penalty(
                         z_target_all[actual_d],
-                        base_recent + draft_tokens,
+                        _recent_window(draft_tokens) or (),
                         repetition_penalty=rep_pen,
                         presence_penalty=pres_pen,
                     )
@@ -881,6 +891,7 @@ def qwen4_mtp_decode_loop(
                 repetition_penalty=float(repetition_penalty),
                 presence_penalty=float(presence_penalty),
                 recent_tokens=recent_slice,
+                rep_window=rep_win,
                 rng=gen_rng,
             )
             cycles += 1

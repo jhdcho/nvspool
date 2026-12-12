@@ -130,7 +130,19 @@ def discover_unified_catalog(
         overrides=moe_overrides,
     )
 
-    # Enrich qwen4-35b with accelerated presets when locally ready
+    # Keep the primary dropdown concise: each model exposes its default mode only
+    # (plus :turbo where MTP fast mode is implemented and locally ready). Every
+    # supported strategy remains in entry["strategies"] for the Custom... popover & API.
+    for name, raw_entry in list(catalog.items()):
+        entry = dict(raw_entry)
+        std_strats = list(entry.get("strategies") or ())
+        default_strat = entry.get("default_strategy") or (std_strats[0] if std_strats else "top4")
+        entry["strategies"] = std_strats
+        entry["model_names"] = [f"{name}:{default_strat}"]
+        entry["has_mtp"] = False
+        catalog[name] = entry
+
+    # Enrich qwen4-35b with accelerated presets; expose Default + :turbo in primary dropdown
     if "qwen4-35b" in catalog:
         entry = dict(catalog["qwen4-35b"])
         store_path = Path(entry["store"])
@@ -142,18 +154,13 @@ def discover_unified_catalog(
             if s not in merged_strats:
                 merged_strats.append(s)
 
-        # Put primary everyday default & high-speed options first in UI dropdown
-        display_order: list[str] = []
-        if "top4" in merged_strats:
-            display_order.append("top4")
-        if mtp_path is not None:
-            display_order.append("turbo")
-        display_order.append("top4fast")
-        for s in std_strats:
-            if s not in display_order:
-                display_order.append(s)
+        default_strat = entry.get("default_strategy") or "top4"
+        primary_order: list[str] = [default_strat]
+        if mtp_path is not None and "turbo" not in primary_order:
+            primary_order.append("turbo")
+
         entry["strategies"] = merged_strats
-        entry["model_names"] = [f"qwen4-35b:{s}" for s in display_order]
+        entry["model_names"] = [f"qwen4-35b:{s}" for s in primary_order]
         entry["has_mtp"] = mtp_path is not None
         if mtp_path is not None:
             entry["mtp_weights"] = str(mtp_path)
@@ -189,6 +196,7 @@ def discover_unified_catalog(
                 "ram_gb": 16,
                 "tiers": [],
                 "size_gb": 15.7,
+                "has_mtp": (cand / "mtp.safetensors").is_file(),
             }
             break
 
@@ -261,20 +269,32 @@ class UnifiedMainThreadWorker:
         self.jobs.put(None)
 
     def available(self) -> dict[str, Any]:
-        av = {name: dict(info) for name, info in self.catalog.items()}
+        av: dict[str, Any] = {}
+        for name, info in self.catalog.items():
+            copied = dict(info)
+            copied["model_names"] = list(info.get("model_names") or ())
+            copied["strategies"] = list(info.get("strategies") or ())
+            copied["tiers"] = list(info.get("tiers") or ())
+            av[name] = copied
         e = self.engine
-        if e is not None and e.p.name not in av:
-            av[e.p.name] = {
-                "name": e.p.name,
-                "store": str(getattr(e.p, "packed", "")),
-                "storage": "dense" if self.backend_kind == "dense" else "fast",
-                "default_strategy": e.p.strategy,
-                "strategies": list(getattr(e.p, "strategies", (e.p.strategy,))),
-                "model_names": e.p.model_names(),
-                "ram_gb": getattr(e.p, "ram_gb", None),
-                "tiers": sorted(getattr(e.p, "tiers", ())) if getattr(e.p, "tiers", None) else [],
-                "size_gb": getattr(e.p, "size_gb", 0.0),
-            }
+        if e is not None:
+            active_mid = f"{e.p.name}:{e.strategy}"
+            if e.p.name not in av:
+                av[e.p.name] = {
+                    "name": e.p.name,
+                    "store": str(getattr(e.p, "packed", "")),
+                    "storage": "dense" if self.backend_kind == "dense" else "fast",
+                    "default_strategy": e.p.strategy,
+                    "strategies": list(getattr(e.p, "strategies", (e.p.strategy,))),
+                    "model_names": [active_mid],
+                    "ram_gb": getattr(e.p, "ram_gb", None),
+                    "tiers": sorted(getattr(e.p, "tiers", ())) if getattr(e.p, "tiers", None) else [],
+                    "size_gb": getattr(e.p, "size_gb", 0.0),
+                    "has_mtp": False,
+                }
+            elif active_mid not in av[e.p.name]["model_names"]:
+                # Include any custom strategy currently loaded via Custom... popover or API
+                av[e.p.name]["model_names"].append(active_mid)
         return av
 
     def status(self) -> dict[str, Any]:
@@ -510,6 +530,349 @@ class UnifiedMainThreadWorker:
                 job.emit(nvspool_serve.DONE)
 
 
+_CUSTOM_MODEL_UI_SNIPPET = r"""
+<dialog id="customModelDialog">
+  <h2>Custom Model &amp; Parameters</h2>
+  <p class="note">Choose any installed model, strategy, RAM tier, and context length. Switching models automatically unloads the active checkpoint first.</p>
+  <div class="field">
+    <label for="customModelName">Model</label>
+    <select id="customModelName"></select>
+  </div>
+  <div class="field">
+    <label for="customStrategy">Strategy / Mode</label>
+    <select id="customStrategy"></select>
+    <p class="note" id="customStrategyHint"></p>
+  </div>
+  <div class="field" id="customRamField" hidden>
+    <label for="customRamTier">RAM Tier</label>
+    <select id="customRamTier"></select>
+  </div>
+  <div class="field">
+    <label for="customContextPreset">Context length (prompt + reply tokens)</label>
+    <select id="customContextPreset">
+      <option value="16384">16,384 (16K)</option>
+      <option value="32768">32,768 (32K)</option>
+      <option value="65536">65,536 (64K)</option>
+      <option value="131072">131,072 (128K)</option>
+      <option value="262144">262,144 (256K)</option>
+      <option value="custom">Custom…</option>
+    </select>
+  </div>
+  <div class="field" id="customContextManualField" hidden>
+    <label for="customContextManual">Custom context tokens</label>
+    <input type="number" id="customContextManual" min="512" step="1024" placeholder="e.g. 98304">
+  </div>
+  <div class="dialog-err" id="customDialogErr" hidden></div>
+  <div class="dialog-actions">
+    <button type="button" id="customCancel">Cancel</button>
+    <button type="button" class="primary" id="customLoad">Load</button>
+  </div>
+</dialog>
+<script>
+(() => {
+  const sel = document.getElementById("model");
+  const dlg = document.getElementById("customModelDialog");
+  if (!sel || !dlg) return;
+
+  const CUSTOM_VAL = "__custom__";
+  const mNameSel = document.getElementById("customModelName");
+  const stratSel = document.getElementById("customStrategy");
+  const stratHint = document.getElementById("customStrategyHint");
+  const ramField = document.getElementById("customRamField");
+  const ramSel = document.getElementById("customRamTier");
+  const ctxPresetSel = document.getElementById("customContextPreset");
+  const ctxManualField = document.getElementById("customContextManualField");
+  const ctxManualInput = document.getElementById("customContextManual");
+  const errEl = document.getElementById("customDialogErr");
+  const cancelBtn = document.getElementById("customCancel");
+  const loadBtn = document.getElementById("customLoad");
+
+  const STRAT_LABELS = {
+    top4: "top4 · Default (<10 GB, fast MoE)",
+    top2: "top2 · Default (<10 GB, low-RAM MoE)",
+    turbo: "turbo · MTP Fast (~20 GB, speculative decode)",
+    top4fast: "top4fast · Fast NVMe (<10 GB, no MTP)",
+    exactfast: "exactfast · Exact 8/8 experts (~20 GB, no MTP)",
+    "exactfast-mtp": "exactfast-mtp · Exact 8/8 + MTP (alias of turbo)",
+    top6: "top6 · Higher quality MoE (6/8 experts)",
+    exact: "exact · Full lossless / exact routing",
+    fill71: "fill71 · Balanced top-k fill",
+  };
+  const ACCEL_STRATS = new Set(["turbo", "top4fast", "exactfast", "exactfast-mtp"]);
+  const MTP_STRATS = new Set(["turbo", "exactfast-mtp"]);
+
+  let catalogModels = [];
+  let lastValidValue = sel.value || "";
+  let decorating = false;
+
+  function friendlyOptionText(mid) {
+    if (!mid || mid === CUSTOM_VAL) return mid;
+    const idx = mid.indexOf(":");
+    if (idx < 0) return mid;
+    const base = mid.slice(0, idx);
+    const tag = mid.slice(idx + 1);
+    if (base === "qwen4-35b" && tag === "top4") return base + " · Default (<10 GB)";
+    if (base === "qwen4-35b" && tag === "turbo") return base + ":turbo · MTP Fast (~20 GB)";
+    if (base === "qwen38-27b" && tag === "exact") return base + " · Dense 4-bit (16 GB)";
+    if (tag === "top4" || tag === "top2") return base + " · Default (<10 GB)";
+    return mid + " · Custom";
+  }
+
+  function decorateModelSelect() {
+    if (decorating) return;
+    decorating = true;
+    try {
+      const opts = sel.querySelectorAll("option");
+      for (const o of opts) {
+        if (o.value && o.value !== CUSTOM_VAL) {
+          o.textContent = friendlyOptionText(o.value);
+        }
+      }
+      if (sel.value && sel.value !== CUSTOM_VAL) {
+        lastValidValue = sel.value;
+      }
+      if (!sel.querySelector('option[value="' + CUSTOM_VAL + '"]')) {
+        const og = document.createElement("optgroup");
+        og.label = "More options";
+        const opt = document.createElement("option");
+        opt.value = CUSTOM_VAL;
+        opt.textContent = "Custom… (strategy, RAM & context)";
+        og.appendChild(opt);
+        sel.appendChild(og);
+      }
+    } finally {
+      decorating = false;
+    }
+  }
+
+  const mo = new MutationObserver(() => decorateModelSelect());
+  mo.observe(sel, { childList: true });
+  decorateModelSelect();
+
+  function syncCustomContextFields() {
+    ctxManualField.hidden = ctxPresetSel.value !== "custom";
+  }
+
+  function syncStrategyAndRam() {
+    const info = catalogModels.find(m => m.name === mNameSel.value);
+    if (!info) return;
+    const prevStrat = stratSel.value;
+    stratSel.innerHTML = "";
+    const strats = Array.isArray(info.strategies) && info.strategies.length ? info.strategies : [info.default_strategy || "exact"];
+    for (const s of strats) {
+      const opt = document.createElement("option");
+      opt.value = s;
+      opt.textContent = STRAT_LABELS[s] || s;
+      stratSel.appendChild(opt);
+    }
+    if (prevStrat && strats.includes(prevStrat)) {
+      stratSel.value = prevStrat;
+    } else if (info.default_strategy && strats.includes(info.default_strategy)) {
+      stratSel.value = info.default_strategy;
+    }
+    updateRamVisibility();
+  }
+
+  function updateRamVisibility() {
+    const info = catalogModels.find(m => m.name === mNameSel.value);
+    if (!info) {
+      ramField.hidden = true;
+      stratHint.textContent = "";
+      return;
+    }
+    const chosenStrat = stratSel.value;
+    const isFixedMem = info.storage === "dense" || (info.name === "qwen4-35b" && ACCEL_STRATS.has(chosenStrat));
+    const tiers = Array.isArray(info.tiers) ? info.tiers : [];
+
+    if (info.name === "qwen4-35b" && MTP_STRATS.has(chosenStrat) && !info.has_mtp) {
+      stratHint.textContent = "Requires mtp_q4.safetensors (run: nvspool pull qwen4-35b --with-mtp).";
+    } else if (isFixedMem) {
+      stratHint.textContent = "Uses a fixed optimized memory configuration.";
+    } else {
+      stratHint.textContent = "Standard NVSpool MoE engine; supports RAM tiers below.";
+    }
+
+    if (isFixedMem || !tiers.length) {
+      ramField.hidden = true;
+      ramSel.innerHTML = "";
+      return;
+    }
+    ramField.hidden = false;
+    ramSel.innerHTML = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "Default (" + (info.ram_gb ? info.ram_gb + " GB" : "auto") + ")";
+    ramSel.appendChild(defOpt);
+    for (const gb of tiers) {
+      const opt = document.createElement("option");
+      opt.value = String(gb);
+      opt.textContent = gb + " GB tier";
+      ramSel.appendChild(opt);
+    }
+  }
+
+  async function openCustomDialog() {
+    errEl.hidden = true;
+    loadBtn.disabled = false;
+    loadBtn.textContent = "Load";
+    try {
+      const res = await fetch("/v1/catalog");
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const data = await res.json();
+      catalogModels = Array.isArray(data.models) ? data.models : [];
+      const active = data.active || {};
+
+      mNameSel.innerHTML = "";
+      if (!catalogModels.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "No models installed";
+        mNameSel.appendChild(opt);
+        loadBtn.disabled = true;
+      } else {
+        for (const m of catalogModels) {
+          const opt = document.createElement("option");
+          opt.value = m.name;
+          const badge = m.storage === "dense" ? "dense" : (m.has_mtp ? "MoE + MTP" : "MoE");
+          opt.textContent = m.name + " (" + badge + ")";
+          mNameSel.appendChild(opt);
+        }
+        const curModel = typeof active.model === "string" ? active.model.split(":")[0] : "";
+        const curStrat = typeof active.model === "string" && active.model.includes(":") ? active.model.split(":")[1] : "";
+        if (curModel && catalogModels.some(m => m.name === curModel)) {
+          mNameSel.value = curModel;
+        }
+        syncStrategyAndRam();
+        if (curStrat && [...stratSel.options].some(o => o.value === curStrat)) {
+          stratSel.value = curStrat;
+          updateRamVisibility();
+        }
+      }
+
+      const curCtx = Number(active.context) || 65536;
+      const presetVals = ["16384", "32768", "65536", "131072", "262144"];
+      if (presetVals.includes(String(curCtx))) {
+        ctxPresetSel.value = String(curCtx);
+        ctxManualInput.value = "";
+      } else {
+        ctxPresetSel.value = "custom";
+        ctxManualInput.value = String(curCtx);
+      }
+      syncCustomContextFields();
+      dlg.showModal();
+    } catch (err) {
+      errEl.textContent = "Failed to load catalog: " + String(err.message || err);
+      errEl.hidden = false;
+      dlg.showModal();
+    }
+  }
+
+  mNameSel.addEventListener("change", syncStrategyAndRam);
+  stratSel.addEventListener("change", updateRamVisibility);
+  ctxPresetSel.addEventListener("change", syncCustomContextFields);
+  cancelBtn.onclick = () => dlg.close();
+
+  loadBtn.onclick = async () => {
+    errEl.hidden = true;
+    const modelName = mNameSel.value;
+    const strat = stratSel.value;
+    if (!modelName) {
+      errEl.textContent = "Select a model first.";
+      errEl.hidden = false;
+      return;
+    }
+    const rawCtx = ctxPresetSel.value === "custom" ? ctxManualInput.value : ctxPresetSel.value;
+    const ctx = parseInt(String(rawCtx || "").trim(), 10);
+    if (!Number.isInteger(ctx) || ctx < 512) {
+      errEl.textContent = "Context length must be an integer >= 512.";
+      errEl.hidden = false;
+      return;
+    }
+    const payload = {
+      model: strat ? (modelName + ":" + strat) : modelName,
+      context: ctx,
+    };
+    if (!ramField.hidden && ramSel.value) {
+      payload.ram_gb = parseInt(ramSel.value, 10);
+    }
+    loadBtn.disabled = true;
+    loadBtn.textContent = "Loading…";
+    try {
+      const res = await fetch("/v1/models/load", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json();
+      if (!res.ok) {
+        throw new Error((body.error && body.error.message) || ("HTTP " + res.status));
+      }
+      lastValidValue = body.model || payload.model;
+      dlg.close();
+      // Clear current selection so refreshMeta() adopts the newly loaded s.model
+      sel.value = "";
+      if (typeof refreshMeta === "function") {
+        await refreshMeta();
+      }
+    } catch (err) {
+      errEl.textContent = String(err.message || err);
+      errEl.hidden = false;
+    } finally {
+      loadBtn.disabled = false;
+      loadBtn.textContent = "Load";
+    }
+  };
+
+  // Capture phase on document runs BEFORE target listener on #model in BASELINE_HTML
+  document.addEventListener("change", (ev) => {
+    if (ev.target !== sel) return;
+    if (sel.value === CUSTOM_VAL) {
+      ev.stopImmediatePropagation();
+      ev.stopPropagation();
+      sel.value = lastValidValue;
+      openCustomDialog();
+      return;
+    }
+    if (sel.value) {
+      lastValidValue = sel.value;
+    }
+  }, true);
+})();
+</script>
+"""
+
+
+def _render_unified_html() -> str:
+    """Inject the slim dropdown decorator and Custom... popover into ``BASELINE_HTML``."""
+    from nvspool.webui import BASELINE_HTML
+
+    if "</body>" in BASELINE_HTML:
+        return BASELINE_HTML.replace("</body>", _CUSTOM_MODEL_UI_SNIPPET + "\n</body>", 1)
+    return BASELINE_HTML + _CUSTOM_MODEL_UI_SNIPPET
+
+
+def _resolve_bare_model_in_body(body: dict[str, Any], worker: UnifiedMainThreadWorker) -> Optional[str]:
+    """If ``body['model']`` is an explicit bare model name in the catalog, return ``name:default_strategy``.
+
+    This guarantees bare requests like ``{"model": "qwen4-35b"}`` always resolve to the
+    low-memory default strategy (e.g. ``qwen4-35b:top4``) even when ``:turbo`` is currently loaded,
+    while requests that omit ``model`` continue targeting the active engine.
+    """
+    raw_model = body.get("model")
+    if not isinstance(raw_model, str):
+        return None
+    stripped = raw_model.strip()
+    if not stripped or ":" in stripped:
+        return None
+    entry = worker.catalog.get(stripped)
+    if entry is None:
+        return None
+    default_strat = entry.get("default_strategy")
+    if not default_strat:
+        return None
+    return f"{stripped}:{default_strat}"
+
+
 def _should_inject_qwen4_thinking_defaults(body: dict[str, Any], worker: UnifiedMainThreadWorker) -> bool:
     """Return True if the request targets ``qwen4_fast`` with thinking ON and omitted temperature."""
     if "temperature" in body and body["temperature"] is not None:
@@ -532,8 +895,26 @@ def _should_inject_qwen4_thinking_defaults(body: dict[str, Any], worker: Unified
 
 
 def create_unified_app(worker: UnifiedMainThreadWorker) -> Any:
-    """Create the shared FastAPI/Web UI app with scoped thinking-default middleware."""
+    """Create the shared FastAPI/Web UI app with slim dropdown + Custom... popover and scoped middleware."""
+    from fastapi.responses import HTMLResponse
+
     app = nvspool_serve.create_app(worker)
+
+    # Replace GET / with our enhanced HTML (leaves nvspool/webui.py & nvspool/serve.py untouched)
+    app.router.routes[:] = [
+        r for r in app.router.routes if not (getattr(r, "path", None) == "/" and "GET" in (getattr(r, "methods", None) or ()))
+    ]
+
+    @app.get("/", response_class=HTMLResponse)
+    def unified_index() -> str:
+        return _render_unified_html()
+
+    @app.get("/v1/catalog")
+    def unified_catalog() -> dict[str, Any]:
+        return {
+            "models": list(worker.available().values()),
+            "active": worker.status(),
+        }
 
     class _UnifiedThinkingDefaultsMiddleware:
         def __init__(self, app: Any) -> None:
@@ -555,12 +936,20 @@ def create_unified_app(worker: UnifiedMainThreadWorker) -> Any:
                 patched = raw
                 try:
                     parsed = json.loads(raw.decode("utf-8"))
-                    if isinstance(parsed, dict) and _should_inject_qwen4_thinking_defaults(parsed, worker):
+                    if isinstance(parsed, dict):
                         updated = dict(parsed)
-                        updated["temperature"] = float(worker.thinking_temp)
-                        if "top_p" not in updated or updated["top_p"] is None:
-                            updated["top_p"] = float(worker.thinking_top_p)
-                        patched = json.dumps(updated).encode("utf-8")
+                        changed = False
+                        rewritten_model = _resolve_bare_model_in_body(updated, worker)
+                        if rewritten_model is not None:
+                            updated["model"] = rewritten_model
+                            changed = True
+                        if _should_inject_qwen4_thinking_defaults(updated, worker):
+                            updated["temperature"] = float(worker.thinking_temp)
+                            if "top_p" not in updated or updated["top_p"] is None:
+                                updated["top_p"] = float(worker.thinking_top_p)
+                            changed = True
+                        if changed:
+                            patched = json.dumps(updated).encode("utf-8")
                 except Exception:
                     pass
                 delivered = False
@@ -766,6 +1155,7 @@ def main(argv: Optional[list[str]] = None, *, open_browser: bool = False) -> int
                 blocked_qsdpa_mb=a.blocked_qsdpa_mb,
                 context=int(use_ctx) if use_ctx is not None else 32768,
                 prefix_cache_dir=prefix_dir,
+                enable_prefix_cache=not a.no_prefix_cache,
                 model_name=DENSE_PROFILE_NAME,
             )
             return eng, "dense"
@@ -898,6 +1288,7 @@ def main(argv: Optional[list[str]] = None, *, open_browser: bool = False) -> int
     else:
         names = ", ".join(avail) if avail else "none found (run 'nvspool pull <model>' or pass '--models-dir')"
         print(f"unified switcher mode on {url} — no model loaded yet (available: {names})", flush=True)
+    del e
     print(f"web chat UI: {url}/", flush=True)
 
     if open_browser:

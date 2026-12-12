@@ -16,10 +16,13 @@ from unittest import mock
 
 import mlx.core as mx
 
+from nvspool import __main__ as nvspool_main
 from nvspool import serve as nvspool_serve
 from nvspool.profile import split_name
 from nvspool.unified_serve import (
     UnifiedMainThreadWorker,
+    _render_unified_html,
+    _resolve_bare_model_in_body,
     _should_inject_qwen4_thinking_defaults,
     backend_for,
     create_unified_app,
@@ -93,11 +96,27 @@ class TestUnifiedServe(unittest.TestCase):
 
             q4 = cat["qwen4-35b"]
             self.assertTrue(q4["has_mtp"])
-            self.assertIn("qwen4-35b:top4", q4["model_names"])
-            self.assertIn("qwen4-35b:turbo", q4["model_names"])
-            self.assertIn("qwen4-35b:top4fast", q4["model_names"])
+            # Primary dropdown exposes ONLY default mode + :turbo (when MTP sidecar is ready)
+            self.assertEqual(q4["model_names"], ["qwen4-35b:top4", "qwen4-35b:turbo"])
+            # Full strategies remain available for Custom... popover and API callers
+            self.assertIn("top4fast", q4["strategies"])
+            self.assertIn("exactfast", q4["strategies"])
+            self.assertIn("exact", q4["strategies"])
             for s in q4["strategies"]:
                 self.assertEqual(split_name(f"qwen4-35b:{s}"), ("qwen4-35b", s))
+
+            g4 = cat["gemma4-26b"]
+            # Non-MTP MoE models expose only their default mode in primary dropdown
+            self.assertEqual(g4["model_names"], ["gemma4-26b:top4"])
+            self.assertGreater(len(g4["strategies"]), 1)
+
+            # Without MTP sidecar, qwen4-35b exposes only default mode in primary dropdown
+            no_mtp_root = root / "no-mtp"
+            _make_fake_moe_store(no_mtp_root, "qwen4-35b", with_mtp=False)
+            with mock.patch("nvspool.unified_serve.home", return_value=root / "empty-home"):
+                cat_no_mtp = discover_unified_catalog(models_dirs=[str(no_mtp_root)])
+                self.assertEqual(cat_no_mtp["qwen4-35b"]["model_names"], ["qwen4-35b:top4"])
+                self.assertFalse(cat_no_mtp["qwen4-35b"]["has_mtp"])
 
             q38 = cat["qwen38-27b"]
             self.assertEqual(q38["model_names"], ["qwen38-27b:exact"])
@@ -270,6 +289,14 @@ class TestUnifiedServe(unittest.TestCase):
         self.assertIn("/v1/chat/completions", routes)
         self.assertIn("/v1/models/load", routes)
         self.assertIn("/v1/models/unload", routes)
+        self.assertIn("/v1/catalog", routes)
+        self.assertIn("/", routes)
+
+        # Rendered unified HTML includes Custom... popover & keeps BASELINE_HTML intact
+        html = _render_unified_html()
+        self.assertIn('id="customModelDialog"', html)
+        self.assertIn("__custom__", html)
+        self.assertIn("/v1/catalog", html)
 
         # CLI validation rejects --ram-gb on fixed-memory turbo & dense models, and invalid --context
         with self.assertRaises(SystemExit):
@@ -292,8 +319,71 @@ class TestUnifiedServe(unittest.TestCase):
             self.assertEqual(payload["dry_run"], "PASS")
             self.assertIn("qwen4-35b", payload["available_models"])
             self.assertIn("qwen38-27b", payload["available_models"])
+            self.assertIn("qwen4-35b:top4", payload["model_ids"])
             self.assertIn("qwen4-35b:turbo", payload["model_ids"])
+            self.assertNotIn("qwen4-35b:top4fast", payload["model_ids"])
             self.assertIn("qwen38-27b:exact", payload["model_ids"])
+
+    def test_bare_model_rewrite_and_custom_active_strategy(self) -> None:
+        cat = {
+            "qwen4-35b": {
+                "name": "qwen4-35b",
+                "store": "/tmp/q4",
+                "storage": "fast",
+                "default_strategy": "top4",
+                "strategies": ["top4", "top6", "exact", "turbo", "top4fast"],
+                "model_names": ["qwen4-35b:top4", "qwen4-35b:turbo"],
+                "ram_gb": 10,
+                "tiers": [10, 15],
+                "size_gb": 31.3,
+                "has_mtp": True,
+            },
+        }
+        worker = UnifiedMainThreadWorker(catalog=cat, open_backend=lambda *a, **k: (None, "standard"))
+        worker.backend_kind = "qwen4_fast"
+        # Explicit bare "qwen4-35b" rewrites to default low-memory strategy even while :turbo is active
+        self.assertEqual(_resolve_bare_model_in_body({"model": "qwen4-35b"}, worker), "qwen4-35b:top4")
+        # Tagged or omitted model is NOT rewritten
+        self.assertIsNone(_resolve_bare_model_in_body({"model": "qwen4-35b:turbo"}, worker))
+        self.assertIsNone(_resolve_bare_model_in_body({}, worker))
+
+        # Active custom strategy (e.g. top4fast loaded via Custom... popover) appears dynamically in available()
+        class _DummyEngine:
+            def __init__(self) -> None:
+                self.p = _FakeProfile("qwen4-35b", "top4fast", ["top4", "turbo", "top4fast"])
+                self.strategy = "top4fast"
+
+        worker.engine = _DummyEngine()
+        avail = worker.available()
+        self.assertIn("qwen4-35b:top4fast", avail["qwen4-35b"]["model_names"])
+        # Base catalog itself is not mutated
+        self.assertNotIn("qwen4-35b:top4fast", worker.catalog["qwen4-35b"]["model_names"])
+
+    def test_copilot_pass3_helpers_and_cli_value_flags(self) -> None:
+        from nvspool.dense.serve_adapter import (
+            _earliest_stop_index as dense_earliest_stop,
+            _safe_stream_prefix as dense_safe_prefix,
+        )
+        from nvspool.qwen4_fast.cli import (
+            _earliest_stop_index as q4_earliest_stop,
+            _safe_stream_prefix as q4_safe_prefix,
+        )
+
+        # CLI _extract_model_arg skips --max-tokens / --prompt / --temp values
+        m, rest = nvspool_main._extract_model_arg(["--max-tokens", "16", "--temp", "0.6", "qwen38-27b"])
+        self.assertEqual(m, "qwen38-27b")
+        self.assertEqual(rest, ["--max-tokens", "16", "--temp", "0.6"])
+
+        m2, _ = nvspool_main._extract_model_arg(["--prompt", "hello", "qwen4-35b:turbo"])
+        self.assertEqual(m2, "qwen4-35b:turbo")
+
+        # Earliest stop string wins regardless of list order, and trailing stop prefixes are withheld
+        for earliest_fn, safe_fn in ((dense_earliest_stop, dense_safe_prefix), (q4_earliest_stop, q4_safe_prefix)):
+            self.assertEqual(earliest_fn("hello END then STOP", ["STOP", "END"]), 6)
+            self.assertEqual(earliest_fn("no match", ["STOP", ""]), -1)
+            self.assertEqual(safe_fn("hello ST", ["STOP"]), "hello ")
+            self.assertEqual(safe_fn("hello world", ["STOP"]), "hello world")
+            self.assertEqual(safe_fn("abc<|im_", ["<|im_end|>"]), "abc")
 
 
 if __name__ == "__main__":

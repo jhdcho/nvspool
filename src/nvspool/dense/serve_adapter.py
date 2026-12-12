@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 import traceback
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 import mlx.core as mx
 import numpy as np
@@ -255,6 +255,36 @@ def _sample_from_logits_1d(
     return int(rng.choice(len(probs), p=probs))
 
 
+def _earliest_stop_index(text: str, stop_strings: Optional[Sequence[str]]) -> int:
+    """Return the earliest index in ``text`` matching any non-empty stop string, or -1."""
+    if not stop_strings or not text:
+        return -1
+    earliest = -1
+    for s in stop_strings:
+        if not s:
+            continue
+        pos = text.find(s)
+        if pos != -1 and (earliest == -1 or pos < earliest):
+            earliest = pos
+    return earliest
+
+
+def _safe_stream_prefix(text: str, stop_strings: Optional[Sequence[str]]) -> str:
+    """Withhold any trailing suffix of ``text`` that is a proper prefix of a stop string."""
+    if not stop_strings or not text:
+        return text
+    hold = 0
+    for s in stop_strings:
+        if len(s) <= 1:
+            continue
+        max_k = min(len(text), len(s) - 1)
+        for k in range(max_k, hold, -1):
+            if text.endswith(s[:k]):
+                hold = k
+                break
+    return text[:-hold] if hold > 0 else text
+
+
 class DenseServeEngine:
     """``nvspool.serve``-compatible engine wrapping ``DenseRuntime`` (executes on main MLX thread)."""
 
@@ -267,6 +297,7 @@ class DenseServeEngine:
         context: int = 32768,
         prefix_cache_dir: str | Path | None = None,
         prefix_cache_gb: float = 8.0,
+        enable_prefix_cache: bool = True,
         model_name: Optional[str] = None,
     ) -> None:
         self.store_dir = Path(store_dir)
@@ -284,13 +315,17 @@ class DenseServeEngine:
             fr_spec_path=fr_spec_path,
         )
         self.runtime = DenseRuntime(self.store_dir, **rt_kw)
-        psc_root = Path(prefix_cache_dir) if prefix_cache_dir is not None else (self.store_dir / "prefix_cache")
-        self.prefix_cache = PrefixStateCache(
-            psc_root,
-            model_fingerprint=self.runtime.model_fingerprint,
-            max_cache_gb=float(prefix_cache_gb),
-        )
-        self.runtime.prefix_cache = self.prefix_cache
+        if enable_prefix_cache:
+            psc_root = Path(prefix_cache_dir) if prefix_cache_dir is not None else (self.store_dir / "prefix_cache")
+            self.prefix_cache: Optional[PrefixStateCache] = PrefixStateCache(
+                psc_root,
+                model_fingerprint=self.runtime.model_fingerprint,
+                max_cache_gb=float(prefix_cache_gb),
+            )
+            self.runtime.prefix_cache = self.prefix_cache
+        else:
+            self.prefix_cache = None
+            self.runtime.prefix_cache = None
 
         self.tokenizer = self.runtime.tokenizer
         self.tok = self.tokenizer
@@ -496,101 +531,98 @@ class DenseServeEngine:
         try:
             if cap > 0 and first_tok not in eos:
                 generated.append(first_tok)
-                splitter.update(tok.decode(generated))
-
-                cur_tok = first_tok
-                cur_hidden = h_post_last if (rt.mtp is not None and rt.mtp.use_post_norm) else h_pre_last
-                lm = rt.model.model.language_model
-                pending_mtp_catchup = None
-
-                while len(generated) < cap:
-                    if stop is not None and stop():
-                        finish_reason = "stop"
-                        break
-                    remaining = cap - len(generated)
-                    d = min(5, remaining - 1)
-                    if eff_temp > 0.0 or d <= 0 or rt.mtp is None or mtp_cache is None:
-                        rt.replay_ssm.wait_rollback()
-                        if eff_temp > 0.0 and rng is not None:
-                            step_logits, _, _ = rt.forward_with_hidden(
-                                mx.array([[cur_tok]], dtype=mx.int32), cache
-                            )
-                            mx.eval(step_logits)
-                            nxt = _sample_from_logits_1d(step_logits[0, -1], eff_temp, eff_top_p, rng)
-                        else:
-                            preds_mx, _, _ = rt.forward_with_hidden_argmax(
-                                mx.array([[cur_tok]], dtype=mx.int32), cache
-                            )
-                            mx.eval(preds_mx)
-                            nxt = int(preds_mx[0, -1].item())
-                        if nxt in eos:
-                            break
-                        generated.append(nxt)
-                        cur_tok = nxt
-                        full_decoded = tok.decode(generated)
-                        if stop_strings and any(s in full_decoded for s in stop_strings):
-                            for s in stop_strings:
-                                pos = full_decoded.find(s)
-                                if pos != -1:
-                                    full_decoded = full_decoded[:pos]
-                                    break
-                            splitter.update(full_decoded)
-                            break
-                        splitter.update(full_decoded)
-                        continue
-
-                    eff_max_d = min(rt.max_draft_depth, remaining - 1) if rt.adaptive_mtp else d
-                    st = mtp_draft_and_verify_step(
-                        last_token=cur_tok,
-                        last_hidden=cur_hidden,
-                        cache=cache,
-                        mtp_cache=mtp_cache,
-                        mtp=rt.mtp,
-                        replay_ssm=rt.replay_ssm,
-                        embed_fn=lm.embed_tokens,
-                        lm_head_fn=rt.model.lm_head,
-                        forward_with_hidden_fn=rt.forward_with_hidden,
-                        forward_with_hidden_argmax_fn=rt.forward_with_hidden_argmax,
-                        num_draft=d,
-                        adaptive_depth=rt.adaptive_mtp,
-                        svip_tau=rt.svip_tau,
-                        svip_extend_tau=rt.svip_extend_tau,
-                        max_draft_depth=eff_max_d,
-                        pending_mtp_catchup=pending_mtp_catchup,
-                        defer_mtp_catchup=True,
-                        async_rollback=True,
-                    )
-                    pending_mtp_catchup = st.get("pending_mtp_catchup")
-                    emitted = st["accepted_tokens"]
-                    cur_tok = int(st["next_tok"])
-                    cur_hidden = st["last_hidden"]
-                    mtp_steps += 1
-                    mtp_accepted_draft += int(st["accepted_draft"])
-
-                    hit_eos = False
-                    for t in emitted:
-                        if t in eos:
-                            hit_eos = True
-                            break
-                        generated.append(int(t))
-                        if len(generated) >= cap:
-                            break
-
-                    full_decoded = tok.decode(generated)
-                    if stop_strings and any(s in full_decoded for s in stop_strings):
-                        for s in stop_strings:
-                            pos = full_decoded.find(s)
-                            if pos != -1:
-                                full_decoded = full_decoded[:pos]
-                                break
-                        splitter.update(full_decoded)
-                        break
-
-                    splitter.update(full_decoded)
-                    if hit_eos:
-                        break
+                first_decoded = tok.decode(generated)
+                first_stop = _earliest_stop_index(first_decoded, stop_strings)
+                if first_stop != -1:
+                    splitter.update(first_decoded[:first_stop])
                 else:
-                    finish_reason = "length"
+                    splitter.update(_safe_stream_prefix(first_decoded, stop_strings))
+
+                    cur_tok = first_tok
+                    cur_hidden = h_post_last if (rt.mtp is not None and rt.mtp.use_post_norm) else h_pre_last
+                    lm = rt.model.model.language_model
+                    pending_mtp_catchup = None
+
+                    while len(generated) < cap:
+                        if stop is not None and stop():
+                            finish_reason = "stop"
+                            break
+                        remaining = cap - len(generated)
+                        d = min(5, remaining - 1)
+                        if eff_temp > 0.0 or d <= 0 or rt.mtp is None or mtp_cache is None:
+                            rt.replay_ssm.wait_rollback()
+                            if eff_temp > 0.0 and rng is not None:
+                                step_logits, _, _ = rt.forward_with_hidden(
+                                    mx.array([[cur_tok]], dtype=mx.int32), cache
+                                )
+                                mx.eval(step_logits)
+                                nxt = _sample_from_logits_1d(step_logits[0, -1], eff_temp, eff_top_p, rng)
+                            else:
+                                preds_mx, _, _ = rt.forward_with_hidden_argmax(
+                                    mx.array([[cur_tok]], dtype=mx.int32), cache
+                                )
+                                mx.eval(preds_mx)
+                                nxt = int(preds_mx[0, -1].item())
+                            if nxt in eos:
+                                break
+                            generated.append(nxt)
+                            cur_tok = nxt
+                            full_decoded = tok.decode(generated)
+                            stop_pos = _earliest_stop_index(full_decoded, stop_strings)
+                            if stop_pos != -1:
+                                splitter.update(full_decoded[:stop_pos])
+                                break
+                            splitter.update(_safe_stream_prefix(full_decoded, stop_strings))
+                            continue
+
+                        eff_max_d = min(rt.max_draft_depth, remaining - 1) if rt.adaptive_mtp else d
+                        st = mtp_draft_and_verify_step(
+                            last_token=cur_tok,
+                            last_hidden=cur_hidden,
+                            cache=cache,
+                            mtp_cache=mtp_cache,
+                            mtp=rt.mtp,
+                            replay_ssm=rt.replay_ssm,
+                            embed_fn=lm.embed_tokens,
+                            lm_head_fn=rt.model.lm_head,
+                            forward_with_hidden_fn=rt.forward_with_hidden,
+                            forward_with_hidden_argmax_fn=rt.forward_with_hidden_argmax,
+                            num_draft=d,
+                            adaptive_depth=rt.adaptive_mtp,
+                            svip_tau=rt.svip_tau,
+                            svip_extend_tau=rt.svip_extend_tau,
+                            max_draft_depth=eff_max_d,
+                            pending_mtp_catchup=pending_mtp_catchup,
+                            defer_mtp_catchup=True,
+                            async_rollback=True,
+                        )
+                        pending_mtp_catchup = st.get("pending_mtp_catchup")
+                        emitted = st["accepted_tokens"]
+                        cur_tok = int(st["next_tok"])
+                        cur_hidden = st["last_hidden"]
+                        mtp_steps += 1
+                        mtp_accepted_draft += int(st["accepted_draft"])
+
+                        hit_eos = False
+                        for t in emitted:
+                            if t in eos:
+                                hit_eos = True
+                                break
+                            generated.append(int(t))
+                            if len(generated) >= cap:
+                                break
+
+                        full_decoded = tok.decode(generated)
+                        stop_pos = _earliest_stop_index(full_decoded, stop_strings)
+                        if stop_pos != -1:
+                            splitter.update(full_decoded[:stop_pos])
+                            break
+
+                        splitter.update(_safe_stream_prefix(full_decoded, stop_strings))
+                        if hit_eos:
+                            break
+                    else:
+                        finish_reason = "length"
         finally:
             rt.replay_ssm.wait_rollback()
             if rt.fr_spec is not None and hasattr(rt.fr_spec, "clear_prompt_tokens"):
@@ -598,12 +630,9 @@ class DenseServeEngine:
             mx.clear_cache()
 
         final_decoded = tok.decode(generated) if generated else ""
-        if stop_strings:
-            for s in stop_strings:
-                pos = final_decoded.find(s)
-                if pos != -1:
-                    final_decoded = final_decoded[:pos]
-                    break
+        final_stop = _earliest_stop_index(final_decoded, stop_strings)
+        if final_stop != -1:
+            final_decoded = final_decoded[:final_stop]
         reasoning_text, raw_content = splitter.finalize(final_decoded)
 
         tool_texts: list[str] = []

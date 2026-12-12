@@ -775,6 +775,14 @@ class DenseRuntime:
         if self._installed_blocked_attn:
             nvspool_attention.install(None)
             self._installed_blocked_attn = False
+        # Release model weights and auxiliary state immediately so RAM drops on unload/switch
+        self.model = None
+        self.mtp = None
+        self.fr_spec = None
+        self.replay_ssm = None
+        self.embed_store = None
+        self._last_prefill_hidden = None
+        gc.collect()
         mx.clear_cache()
 
     def __enter__(self) -> DenseRuntime:

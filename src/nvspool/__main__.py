@@ -49,6 +49,9 @@ _VALUE_FLAGS = frozenset({
     "--fr-spec",
     "--blocked-qsdpa-mb",
     "--name",
+    "--max-tokens",
+    "--prompt",
+    "--temp",
 })
 
 
