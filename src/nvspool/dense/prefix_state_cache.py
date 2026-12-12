@@ -248,7 +248,11 @@ class _AtomicNoCacheWriter:
         self.bytes_written = 0
 
     def __enter__(self) -> _AtomicNoCacheWriter:
-        fd = os.open(str(self.tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        fd = os.open(str(self.tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
         try:
             fcntl.fcntl(fd, _F_NOCACHE, 1)
         except OSError:
@@ -297,10 +301,36 @@ def _write_atomic_nocache(path: Path, data: bytes | memoryview) -> None:
         w.write(data)
 
 
+def _ensure_private_dir(path: Path) -> None:
+    """Create ``path`` (if missing) and restrict permissions to owner-only (``0700``)."""
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
 def _write_atomic_bytes(path: Path, data: bytes) -> None:
     tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{threading.get_ident()}.tmp")
-    with open(tmp, "wb") as f:
-        f.write(data)
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    ok = False
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(data)
+        ok = True
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if not ok:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     os.replace(tmp, path)
 
 
@@ -343,7 +373,7 @@ class PrefixStateCache:
         max_cache_gb: float = 16.0,
     ) -> None:
         self.root = Path(cache_root)
-        self.root.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(self.root)
         self.model_fingerprint = str(model_fingerprint)
         self.max_cache_bytes = int(float(max_cache_gb) * (1 << 30))
         self.index_path = self.root / "index.json"
@@ -442,7 +472,7 @@ class PrefixStateCache:
     ) -> dict[str, Any]:
         """Serialize pre-snapshotted tensors and persist via ``F_NOCACHE`` ``os.pwrite``."""
         entry_dir = self.root / prefix_hash
-        entry_dir.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(entry_dir)
         tokens_sha256 = hashlib.sha256(tokens_arr.tobytes()).hexdigest()
 
         state_path = entry_dir / "state.bin"

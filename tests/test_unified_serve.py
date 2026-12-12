@@ -471,6 +471,33 @@ class TestUnifiedServe(unittest.TestCase):
         )()
         self.assertEqual(q4_rt.get_io_stats()["experts_bytes"], 12288)
 
+    def test_prefix_cache_owner_only_permissions(self) -> None:
+        import os
+        import stat
+        from mlx_lm.models.cache import KVCache
+        from nvspool.dense.prefix_state_cache import PrefixStateCache
+        from nvspool.qwen4_fast.prefix_cache import Qwen4PrefixStateCache
+
+        for cls in (PrefixStateCache, Qwen4PrefixStateCache):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td) / "shared_cache"
+                root.mkdir(mode=0o755)
+                os.chmod(root, 0o755)
+                psc = cls(root, model_fingerprint="fp-perm-test")
+                self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
+
+                kv = KVCache()
+                kv.keys = mx.ones((1, 2, 4, 8), dtype=mx.bfloat16)
+                kv.values = mx.ones((1, 2, 4, 8), dtype=mx.bfloat16)
+                kv.offset = 4
+                info = psc.save([1, 2, 3, 4], [kv], async_write=False)
+
+                entry_dir = root / info["prefix_hash"]
+                self.assertEqual(stat.S_IMODE(entry_dir.stat().st_mode), 0o700)
+                for fname in ("state.bin", "tokens.bin", "meta.json"):
+                    self.assertEqual(stat.S_IMODE((entry_dir / fname).stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE((root / "index.json").stat().st_mode), 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()
