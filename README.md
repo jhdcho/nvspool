@@ -241,10 +241,10 @@ uv pip install --python ~/.nvspool-qwen4/bin/python --no-deps nvspool
 ~/.nvspool-qwen4/bin/nvspool app qwen4-35b:top4fast
 ```
 
-- `nvspool app qwen4-35b:turbo` (or `nvspool serve qwen4-35b:turbo`) routes straight to the native
-  `nvspool qwen4-fast` server (`http://127.0.0.1:11500/`) with live Web UI switching across
-  `qwen4-35b:turbo`, `qwen4-35b:top4fast`, and `qwen4-35b:top4` (legacy aliases `:exactfast` and
-  `:exactfast-mtp` also accepted).
+- `nvspool app` and `nvspool serve` run a **unified single-server switcher** (`http://127.0.0.1:11500/`)
+  with live unload-before-load switching across all local models in one UI dropdown — including
+  `qwen4-35b` (`:top4`, `:turbo`, `:top4fast`), `qwen38-27b` (dense 4-bit), `qwen36-35b`,
+  `gemma4-26b`, and `glm47-flash` (legacy aliases `:exactfast` and `:exactfast-mtp` also accepted).
 - To store NVSpool's copy on an external SSD, pass `--store-dir /Volumes/YourSSD/nvspool-models/qwen4-35b`
   (or set `NVSPOOL_HOME=/Volumes/YourSSD/nvspool`).
 - For **lossless 4-bit dense models** (`Qwen3.8-27B` in `15.7–18.1 GiB` through `128k` context),

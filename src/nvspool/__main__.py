@@ -405,21 +405,8 @@ def main(argv):
         from nvspool.chat import main as run
         run(rest)
     elif cmd in ("app", "serve"):
-        routed = _route_app_or_serve(cmd, rest)
-        if routed is not None:
-            target, routed_args = routed
-            if target == "qwen4-fast":
-                from nvspool.qwen4_fast.cli import main as qwen4_fast
-                raise SystemExit(qwen4_fast(routed_args))
-            if target == "dense":
-                from nvspool.dense.cli import main as dense
-                raise SystemExit(dense(routed_args))
-        if cmd == "app":
-            from nvspool.serve import app_main
-            app_main(rest)
-        else:
-            from nvspool.serve import main as serve
-            serve(rest)
+        from nvspool.unified_serve import main as unified_serve
+        raise SystemExit(unified_serve(rest, open_browser=(cmd == "app")))
     elif cmd == "ps":
         from nvspool.serve import ps_main
         ps_main(rest)
