@@ -1096,7 +1096,7 @@ def _create_qwen4_app(worker: _MainThreadWorker) -> Any:
                     if not delivered:
                         delivered = True
                         return {"type": "http.request", "body": patched, "more_body": False}
-                    return {"type": "http.disconnect"}
+                    return await receive()
 
                 await self.inner(scope, _replay_receive, send)
                 return

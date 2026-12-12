@@ -134,8 +134,9 @@ def format_models_help(profiles=PROFILES, *, show_all=False):
 def split_name(model):
     """'qwen36-35b:top4' -> ('qwen36-35b', 'top4'); no tag -> (name, None)."""
     name, _, tag = (model or "").partition(":")
-    if tag and tag not in STRATEGIES:
-        raise ValueError(f"unknown strategy tag {tag!r}; use one of {', '.join(STRATEGIES)}")
+    valid = STRATEGIES + ACCELERATED_STRATEGIES
+    if tag and tag not in valid:
+        raise ValueError(f"unknown strategy tag {tag!r}; use one of {', '.join(valid)}")
     return name, (tag or None)
 
 

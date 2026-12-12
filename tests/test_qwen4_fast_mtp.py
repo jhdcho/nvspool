@@ -125,9 +125,13 @@ class TestQwen4FastPortable(unittest.TestCase):
             p_tag = resolve(f"qwen4-35b:{tag}")
             self.assertEqual(p_tag.strategy, tag)
 
-        # Standard profile resolve rejects accelerated-only tags (prevents Policy crash)
+        # Standard profile resolve rejects accelerated-only tags (prevents Policy crash),
+        # while split_name still parses them so qwen4-fast's /v1/models & /v1/chat/completions work.
+        from nvspool.profile import split_name
+
         for tag in accel_q4_tags:
-            with self.assertRaises(ValueError):
+            self.assertEqual(split_name(f"qwen4-35b:{tag}"), ("qwen4-35b", tag))
+            with self.assertRaises(SystemExit):
                 resolve(f"qwen4-35b:{tag}")
 
         short_help = format_models_help(show_all=False)
