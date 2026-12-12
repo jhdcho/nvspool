@@ -1056,7 +1056,16 @@ class Qwen4FastRuntime(Runtime):
             out["ple"] = dict(st) if isinstance(st, dict) else {}
         if self.store is not None and hasattr(self.store, "ledger"):
             ledger = self.store.ledger
-            out["experts_bytes"] = int(sum(getattr(e, "nbytes", 0) for e in ledger)) if ledger else 0
+            out["experts_bytes"] = (
+                int(
+                    sum(
+                        (e[5] if isinstance(e, (tuple, list)) and len(e) > 5 else getattr(e, "nbytes", 0))
+                        for e in ledger
+                    )
+                )
+                if ledger
+                else 0
+            )
         if self.prefix_cache is not None and hasattr(self.prefix_cache, "stats"):
             st = self.prefix_cache.stats
             out["prefix_cache"] = dict(st) if isinstance(st, dict) else {}

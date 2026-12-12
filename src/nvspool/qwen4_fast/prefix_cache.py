@@ -232,34 +232,76 @@ def _bytes_view_to_mx(buf: np.ndarray, entry: dict[str, Any]) -> mx.array:
     return mx.array(raw.view(np_dt).reshape(shape))
 
 
-def _write_atomic_nocache(path: Path, data: bytes | memoryview) -> None:
-    """Atomically write ``data`` to ``path`` via ``O_WRONLY`` + ``F_NOCACHE`` + 4 MiB ``os.pwrite`` chunks."""
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{threading.get_ident()}.tmp")
-    mv = memoryview(data)
-    total = len(mv)
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-    ok = False
-    try:
+def _detached_to_bytes_view(code: str, np_arr: np.ndarray) -> memoryview:
+    """Return a 1D byte ``memoryview`` for an already-detached host ``np.ndarray`` without extra copies."""
+    if not isinstance(np_arr, np.ndarray):
+        raise TypeError(
+            f"Background serializer received non-NumPy tensor ({type(np_arr).__name__}); "
+            "all MLX arrays must be detached via _detach_mx_to_numpy() on the main thread."
+        )
+    if code == "BF16_RNE_F32":
+        return memoryview(np.ascontiguousarray(fp32_to_bf16_rne_u16(np_arr))).cast("B")
+    return memoryview(np.ascontiguousarray(np_arr)).cast("B")
+
+
+class _AtomicNoCacheWriter:
+    """Stream chunks directly to an ``F_NOCACHE`` temp file while computing SHA-256 incrementally."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{threading.get_ident()}.tmp")
+        self._fd: Optional[int] = None
+        self._hasher = hashlib.sha256()
+        self.bytes_written = 0
+
+    def __enter__(self) -> _AtomicNoCacheWriter:
+        fd = os.open(str(self.tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
         try:
             fcntl.fcntl(fd, _F_NOCACHE, 1)
         except OSError:
             pass
-        written = 0
-        while written < total:
-            end = min(written + _NOCACHE_WRITE_CHUNK, total)
-            n = os.pwrite(fd, mv[written:end], written)
+        self._fd = fd
+        return self
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        assert self._fd is not None
+        mv = memoryview(data)
+        if mv.format != "B":
+            mv = mv.cast("B")
+        total = len(mv)
+        pos = 0
+        while pos < total:
+            end = min(pos + _NOCACHE_WRITE_CHUNK, total)
+            chunk = mv[pos:end]
+            n = os.pwrite(self._fd, chunk, self.bytes_written)
             if n <= 0:
-                raise OSError(f"Short pwrite to {tmp} at offset {written}/{total}")
-            written += n
-        ok = True
-    finally:
-        os.close(fd)
-        if not ok:
+                raise OSError(f"Short pwrite to {self.tmp} at offset {self.bytes_written}")
+            self._hasher.update(chunk[:n])
+            self.bytes_written += n
+            pos += n
+        return total
+
+    def hexdigest(self) -> str:
+        return self._hasher.hexdigest()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        fd = self._fd
+        self._fd = None
+        if fd is not None:
+            os.close(fd)
+        if exc_type is None:
+            os.replace(self.tmp, self.path)
+        else:
             try:
-                os.unlink(tmp)
+                os.unlink(self.tmp)
             except OSError:
                 pass
-    os.replace(tmp, path)
+
+
+def _write_atomic_nocache(path: Path, data: bytes | memoryview) -> None:
+    """Atomically write ``data`` to ``path`` via ``O_WRONLY`` + ``F_NOCACHE`` + 4 MiB ``os.pwrite`` chunks."""
+    with _AtomicNoCacheWriter(path) as w:
+        w.write(data)
 
 
 def _write_atomic_bytes(path: Path, data: bytes) -> None:
@@ -413,45 +455,39 @@ class Qwen4PrefixStateCache:
         entry_dir.mkdir(parents=True, exist_ok=True)
         tokens_sha256 = hashlib.sha256(tokens_arr.tobytes()).hexdigest()
 
-        chunks: list[bytes] = []
-        offset = 0
-        tensors_meta: list[dict[str, Any]] = []
-
-        for name, code, shape, np_arr, _, extra in detached_plan:
-            pad = (-offset) % 16
-            if pad:
-                chunks.append(b"\x00" * pad)
-                offset += pad
-            payload = _detached_to_bytes(code, np_arr)
-            n = len(payload)
-            rec: dict[str, Any] = {
-                "name": name,
-                "dtype": code,
-                "shape": shape,
-                "offset": offset,
-                "nbytes": n,
-            }
-            if extra:
-                rec.update(extra)
-            tensors_meta.append(rec)
-            chunks.append(payload)
-            offset += n
-
-        payload_bytes = offset
-        padded_bytes = max(PAGE, _align_up(payload_bytes, PAGE))
-        if padded_bytes > payload_bytes:
-            chunks.append(b"\x00" * (padded_bytes - payload_bytes))
-
-        state_bytes = b"".join(chunks)
-        del chunks
-        state_sha256 = hashlib.sha256(state_bytes).hexdigest()
-
         state_path = entry_dir / "state.bin"
         tokens_path = entry_dir / "tokens.bin"
         meta_path = entry_dir / "meta.json"
 
-        _write_atomic_nocache(state_path, state_bytes)
-        del state_bytes
+        offset = 0
+        tensors_meta: list[dict[str, Any]] = []
+        with _AtomicNoCacheWriter(state_path) as writer:
+            for name, code, shape, np_arr, _, extra in detached_plan:
+                pad = (-offset) % 16
+                if pad:
+                    writer.write(b"\x00" * pad)
+                    offset += pad
+                mv = _detached_to_bytes_view(code, np_arr)
+                n = len(mv)
+                rec: dict[str, Any] = {
+                    "name": name,
+                    "dtype": code,
+                    "shape": shape,
+                    "offset": offset,
+                    "nbytes": n,
+                }
+                if extra:
+                    rec.update(extra)
+                tensors_meta.append(rec)
+                writer.write(mv)
+                offset += n
+
+            payload_bytes = offset
+            padded_bytes = max(PAGE, _align_up(payload_bytes, PAGE))
+            if padded_bytes > payload_bytes:
+                writer.write(b"\x00" * (padded_bytes - payload_bytes))
+            state_sha256 = writer.hexdigest()
+
         _write_atomic_bytes(tokens_path, tokens_arr.tobytes())
 
         now = time.time()
@@ -960,8 +996,64 @@ class Qwen4PrefixStateCache:
             if existing_cache is not None and existing_cache.model_fingerprint == fp
             else cls(cache_root, model_fingerprint=fp)
         )
-        template_cache = rt.make_cache() if hasattr(rt, "make_cache") else rt.model.make_cache()
+        trunk_cache = rt.make_cache() if hasattr(rt, "make_cache") else rt.model.make_cache()
+        meta_path = psc.root / prefix_hash / "meta.json"
+        snap_meta: dict[str, Any] = {}
+        if meta_path.is_file():
+            try:
+                snap_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                snap_meta = {}
+
+        snap_num_layers = snap_meta.get("num_layers")
+        mtp_cache: Any = None
+        if snap_num_layers is not None and int(snap_num_layers) == len(trunk_cache) + 1:
+            if hasattr(rt, "make_mtp_cache") and getattr(rt, "mtp", None) is not None:
+                mtp_cache = rt.make_mtp_cache()
+            else:
+                from mlx_lm.models.cache import KVCache, QuantizedKVCache
+
+                mtp_layer_idx = len(trunk_cache)
+                mtp_entries = [
+                    t for t in (snap_meta.get("tensors") or ()) if int(t.get("layer", -1)) == mtp_layer_idx
+                ]
+                has_cachelist = any(str(t.get("kind", "")).startswith("cachelist_kv_") for t in mtp_entries)
+                if has_cachelist:
+                    from mlx_lm.models.cache import CacheList
+
+                    sub_count = max((int(t.get("sub_idx", 0)) for t in mtp_entries), default=1) + 1
+                    subs = []
+                    for sub_i in range(sub_count):
+                        sub_rec = next((t for t in mtp_entries if int(t.get("sub_idx", -1)) == sub_i), None)
+                        if sub_rec and sub_rec.get("kind") == "cachelist_kv_quant":
+                            subs.append(
+                                QuantizedKVCache(
+                                    group_size=int(sub_rec.get("group_size") or 64),
+                                    bits=int(sub_rec.get("bits") or 4),
+                                )
+                            )
+                        else:
+                            subs.append(KVCache())
+                    mtp_cache = CacheList(*subs)
+                else:
+                    kv_rec = next((t for t in mtp_entries if t.get("kind") == "kv_quant"), None)
+                    if kv_rec is not None:
+                        mtp_cache = QuantizedKVCache(
+                            group_size=int(kv_rec.get("group_size") or 64),
+                            bits=int(kv_rec.get("bits") or 4),
+                        )
+                    else:
+                        mtp_cache = KVCache()
+            template_cache = [*trunk_cache, mtp_cache]
+        else:
+            template_cache = trunk_cache
+
         restored = psc.restore(prefix_hash, template_cache)
+        if mtp_cache is not None:
+            restored["cache"] = trunk_cache
+            restored["mtp_cache"] = mtp_cache
+        else:
+            restored["mtp_cache"] = None
         restored["load_seconds"] = t_loaded - t_wake0
         restored["wake_seconds"] = time.perf_counter() - t_wake0
         return rt, restored

@@ -315,6 +315,7 @@ class DenseRuntime:
                 "format": self.manifest.get("format", "lossless_q4"),
                 "core_sha256": (self.manifest.get("core") or {}).get("sha256", ""),
                 "embed_sha256": (self.manifest.get("embed") or {}).get("sha256", ""),
+                "config": self._config_dict,
                 "kv_bits": self.kv_bits,
             },
             sort_keys=True,

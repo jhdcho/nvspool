@@ -385,6 +385,92 @@ class TestUnifiedServe(unittest.TestCase):
             self.assertEqual(safe_fn("hello world", ["STOP"]), "hello world")
             self.assertEqual(safe_fn("abc<|im_", ["<|im_end|>"]), "abc")
 
+    def test_copilot_pass4_regressions(self) -> None:
+        from mlx_lm.models.cache import CacheList, KVCache
+        from nvspool.dense.runtime import DenseRuntime
+        from nvspool.qwen4_fast.cli import _Qwen4Profile
+        from nvspool.qwen4_fast.prefix_cache import Qwen4PrefixStateCache
+        from nvspool.qwen4_fast.runtime import Qwen4FastRuntime
+
+        # 1. DenseRuntime._compute_model_fingerprint incorporates model config (e.g. RoPE settings)
+        rt_a = DenseRuntime.__new__(DenseRuntime)
+        rt_a.manifest = {"format": "lossless_q4", "core": {"sha256": "aaa"}, "embed": {"sha256": "bbb"}}
+        rt_a.kv_bits = 4
+        rt_a._config_dict = {"rope_theta": 1000000.0}
+        rt_b = DenseRuntime.__new__(DenseRuntime)
+        rt_b.manifest = rt_a.manifest
+        rt_b.kv_bits = 4
+        rt_b._config_dict = {"rope_theta": 5000000.0}
+        self.assertNotEqual(rt_a._compute_model_fingerprint(), rt_b._compute_model_fingerprint())
+
+        # 2. nvspool models --models-dir finds qwen38-27b on external directories
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dense_dir = _make_fake_dense_store(root, "qwen38-27b")
+            buf = io.StringIO()
+            with mock.patch("nvspool.profile.home", return_value=root / "empty-home"):
+                with redirect_stdout(buf):
+                    nvspool_main._models_main(["--models-dir", str(root)])
+            self.assertIn(f"ready (dense: {dense_dir})", buf.getvalue())
+
+        # 3. _Qwen4Profile.model_names() includes active non-default preset (e.g. exactfast)
+        prof = _Qwen4Profile(Path("/tmp/q4"), preset="exactfast")
+        self.assertIn("qwen4-35b:exactfast", prof.model_names())
+
+        # 4 & 5. Streaming F_NOCACHE save + wake_from_sleep with MTP cache template
+        with tempfile.TemporaryDirectory() as td:
+            cache_root = Path(td) / "psc"
+            psc = Qwen4PrefixStateCache(cache_root, model_fingerprint="fp-mtp-test")
+            trunk_kv = KVCache()
+            trunk_kv.keys = mx.ones((1, 2, 4, 8), dtype=mx.bfloat16)
+            trunk_kv.values = mx.full((1, 2, 4, 8), 2.0, dtype=mx.bfloat16)
+            trunk_kv.offset = 4
+            mtp_sub0 = KVCache()
+            mtp_sub0.keys = mx.full((1, 1, 3, 8), 3.0, dtype=mx.bfloat16)
+            mtp_sub0.values = mx.full((1, 1, 3, 8), 4.0, dtype=mx.bfloat16)
+            mtp_sub0.offset = 3
+            mtp_sub1 = KVCache()
+            mtp_sub1.keys = mx.full((1, 1, 3, 8), 5.0, dtype=mx.bfloat16)
+            mtp_sub1.values = mx.full((1, 1, 3, 8), 6.0, dtype=mx.bfloat16)
+            mtp_sub1.offset = 3
+            mtp_cl = CacheList(mtp_sub0, mtp_sub1)
+
+            save_info = psc.save([10, 20, 30, 40], [trunk_kv, mtp_cl], next_token_id=99, async_write=False)
+
+            class _FakeMtpRt:
+                model_fingerprint = "fp-mtp-test"
+                mtp = object()
+
+                def make_cache(self) -> list[Any]:
+                    return [KVCache()]
+
+                def make_mtp_cache(self) -> Any:
+                    return CacheList(KVCache(), KVCache())
+
+            _, woken = psc.wake_from_sleep(
+                Path(td),
+                cache_root,
+                save_info["prefix_hash"],
+                runtime_factory=lambda *a, **k: _FakeMtpRt(),
+            )
+            self.assertEqual(len(woken["cache"]), 1)
+            self.assertIsNotNone(woken["mtp_cache"])
+            self.assertEqual(woken["cache"][0].offset, 4)
+            self.assertEqual(woken["mtp_cache"].caches[0].offset, 3)
+            self.assertEqual(woken["mtp_cache"].caches[1].offset, 3)
+
+        # 6. Qwen4FastRuntime.get_io_stats() sums tuple byte field at index 5
+        q4_rt = Qwen4FastRuntime.__new__(Qwen4FastRuntime)
+        q4_rt.embed_store = None
+        q4_rt.ple_store = None
+        q4_rt.prefix_cache = None
+        q4_rt.store = type(
+            "_FakeStore",
+            (),
+            {"ledger": [(1, "decode", 10, 0, 4, 4096, 0.001), (1, "decode", 10, 1, 4, 8192, 0.002)]},
+        )()
+        self.assertEqual(q4_rt.get_io_stats()["experts_bytes"], 12288)
+
 
 if __name__ == "__main__":
     unittest.main()

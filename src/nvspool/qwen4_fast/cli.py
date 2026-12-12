@@ -201,7 +201,11 @@ class _Qwen4Profile:
         self.size_gb = spec["size_gb"]
 
     def model_names(self) -> list[str]:
-        return [f"{self.name}:{s}" for s in self.strategies]
+        names = [f"{self.name}:{s}" for s in self.strategies]
+        active = f"{self.name}:{self.strategy}"
+        if active not in names:
+            names.append(active)
+        return names
 
 
 class _ThinkStreamSplitter:
@@ -1239,8 +1243,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         app = _create_qwen4_app(worker)
         avail = worker.available()
         model_names = avail[MODEL_BASE_NAME]["model_names"]
-        assert model_names == [f"{MODEL_BASE_NAME}:{p}" for p in PRESET_ORDER], model_names
-        assert worker.status()["model"] == f"{MODEL_BASE_NAME}:{resolved_preset}"
+        expected_names = [f"{MODEL_BASE_NAME}:{p}" for p in PRESET_ORDER]
+        active_name = f"{MODEL_BASE_NAME}:{resolved_preset}"
+        if active_name not in expected_names:
+            expected_names.append(active_name)
+        assert model_names == expected_names, model_names
+        assert worker.status()["model"] == active_name
         routes = sorted({getattr(r, "path", "") for r in app.routes if getattr(r, "path", "")})
         print(
             json.dumps(

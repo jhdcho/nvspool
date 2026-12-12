@@ -312,8 +312,25 @@ def _models_main(argv):
             print(f"{name:14s}  {size:8s}  tiers: {tiers:15s}  modes: {', '.join(modes)}")
         print(f"{'':14s}  repo: {p.repo or '-'}  |  {status}")
 
-    dense_dir = home() / "models" / "qwen38-27b"
-    dense_status = f"ready (dense: {dense_dir})" if (dense_dir / "manifest.json").is_file() else "not set up"
+    dense_candidates = []
+    for raw in a.models_dir:
+        if raw:
+            root = Path(raw).expanduser()
+            dense_candidates.append(root / "qwen38-27b")
+            if root.name == "qwen38-27b":
+                dense_candidates.append(root)
+    dense_candidates.append(home() / "models" / "qwen38-27b")
+    dense_dir = next(
+        (
+            cand
+            for cand in dense_candidates
+            if (cand / "manifest.json").is_file()
+            and (cand / "core.safetensors").is_file()
+            and (cand / "embed.bin").is_file()
+        ),
+        None,
+    )
+    dense_status = f"ready (dense: {dense_dir})" if dense_dir is not None else "not set up"
     print(f"{'qwen38-27b':14s}  {'15.7 GB':8s}  tiers: {'16-18 GB (128k)':15s}  modes: qwen38-27b (lossless dense)")
     print(f"{'':14s}  command: nvspool dense  |  {dense_status}")
 

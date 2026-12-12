@@ -1155,6 +1155,7 @@ def main(argv: Optional[list[str]] = None, *, open_browser: bool = False) -> int
                 blocked_qsdpa_mb=a.blocked_qsdpa_mb,
                 context=int(use_ctx) if use_ctx is not None else 32768,
                 prefix_cache_dir=prefix_dir,
+                prefix_cache_gb=a.prefix_max_cache_gb,
                 enable_prefix_cache=not a.no_prefix_cache,
                 model_name=DENSE_PROFILE_NAME,
             )

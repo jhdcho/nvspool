@@ -211,34 +211,90 @@ def _bytes_view_to_mx(buf: np.ndarray, entry: dict[str, Any]) -> mx.array:
     return mx.array(raw.view(np_dt).reshape(shape))
 
 
-def _write_atomic_nocache(path: Path, data: bytes | memoryview) -> None:
-    """Atomically write ``data`` to ``path`` via ``O_WRONLY`` + ``F_NOCACHE`` + 4 MiB ``os.pwrite``."""
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{threading.get_ident()}.tmp")
-    mv = memoryview(data)
-    total = len(mv)
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-    ok = False
-    try:
+def _snapshot_to_bytes_view(
+    code: str,
+    view: mx.array | np.ndarray,
+    kv_slice_len: Optional[int] = None,
+) -> memoryview:
+    """Return a 1D byte ``memoryview`` for a detached NumPy (or evaluated MLX) snapshot without extra copies."""
+    if isinstance(view, np.ndarray):
+        if code == "BF16_RNE_F32":
+            return memoryview(np.ascontiguousarray(fp32_to_bf16_rne_u16(view))).cast("B")
+        return memoryview(np.ascontiguousarray(view)).cast("B")
+
+    if code == "BF16_RNE_F32":
+        np_arr = np.asarray(view, dtype=np.float32)
+        if kv_slice_len is not None:
+            np_arr = np_arr[..., :kv_slice_len, :]
+        return memoryview(np.ascontiguousarray(fp32_to_bf16_rne_u16(np_arr))).cast("B")
+
+    if code == "BF16":
+        np_arr = np.asarray(view, dtype=np.uint16)
+    else:
+        np_arr = np.asarray(view)
+    if kv_slice_len is not None:
+        np_arr = np_arr[..., :kv_slice_len, :]
+    return memoryview(np.ascontiguousarray(np_arr)).cast("B")
+
+
+class _AtomicNoCacheWriter:
+    """Stream chunks directly to an ``F_NOCACHE`` temp file while computing SHA-256 incrementally."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{threading.get_ident()}.tmp")
+        self._fd: Optional[int] = None
+        self._hasher = hashlib.sha256()
+        self.bytes_written = 0
+
+    def __enter__(self) -> _AtomicNoCacheWriter:
+        fd = os.open(str(self.tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
         try:
             fcntl.fcntl(fd, _F_NOCACHE, 1)
         except OSError:
             pass
-        written = 0
-        while written < total:
-            end = min(written + _NOCACHE_WRITE_CHUNK, total)
-            n = os.pwrite(fd, mv[written:end], written)
+        self._fd = fd
+        return self
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        assert self._fd is not None
+        mv = memoryview(data)
+        if mv.format != "B":
+            mv = mv.cast("B")
+        total = len(mv)
+        pos = 0
+        while pos < total:
+            end = min(pos + _NOCACHE_WRITE_CHUNK, total)
+            chunk = mv[pos:end]
+            n = os.pwrite(self._fd, chunk, self.bytes_written)
             if n <= 0:
-                raise OSError(f"Short pwrite to {tmp} at offset {written}/{total}")
-            written += n
-        ok = True
-    finally:
-        os.close(fd)
-        if not ok:
+                raise OSError(f"Short pwrite to {self.tmp} at offset {self.bytes_written}")
+            self._hasher.update(chunk[:n])
+            self.bytes_written += n
+            pos += n
+        return total
+
+    def hexdigest(self) -> str:
+        return self._hasher.hexdigest()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        fd = self._fd
+        self._fd = None
+        if fd is not None:
+            os.close(fd)
+        if exc_type is None:
+            os.replace(self.tmp, self.path)
+        else:
             try:
-                os.unlink(tmp)
+                os.unlink(self.tmp)
             except OSError:
                 pass
-    os.replace(tmp, path)
+
+
+def _write_atomic_nocache(path: Path, data: bytes | memoryview) -> None:
+    """Atomically write ``data`` to ``path`` via ``O_WRONLY`` + ``F_NOCACHE`` + 4 MiB ``os.pwrite``."""
+    with _AtomicNoCacheWriter(path) as w:
+        w.write(data)
 
 
 def _write_atomic_bytes(path: Path, data: bytes) -> None:
@@ -389,45 +445,39 @@ class PrefixStateCache:
         entry_dir.mkdir(parents=True, exist_ok=True)
         tokens_sha256 = hashlib.sha256(tokens_arr.tobytes()).hexdigest()
 
-        chunks: list[bytes] = []
-        offset = 0
-        tensors_meta: list[dict[str, Any]] = []
-
-        for name, code, shape, view, kv_slice_len, extra in tensor_plan:
-            pad = (-offset) % 16
-            if pad:
-                chunks.append(b"\x00" * pad)
-                offset += pad
-            payload = _snapshot_to_bytes(code, view, kv_slice_len)
-            n = len(payload)
-            rec: dict[str, Any] = {
-                "name": name,
-                "dtype": code,
-                "shape": shape,
-                "offset": offset,
-                "nbytes": n,
-            }
-            if extra:
-                rec.update(extra)
-            tensors_meta.append(rec)
-            chunks.append(payload)
-            offset += n
-
-        payload_bytes = offset
-        padded_bytes = max(PAGE, _align_up(payload_bytes, PAGE))
-        if padded_bytes > payload_bytes:
-            chunks.append(b"\x00" * (padded_bytes - payload_bytes))
-
-        state_bytes = b"".join(chunks)
-        del chunks
-        state_sha256 = hashlib.sha256(state_bytes).hexdigest()
-
         state_path = entry_dir / "state.bin"
         tokens_path = entry_dir / "tokens.bin"
         meta_path = entry_dir / "meta.json"
 
-        _write_atomic_nocache(state_path, state_bytes)
-        del state_bytes
+        offset = 0
+        tensors_meta: list[dict[str, Any]] = []
+        with _AtomicNoCacheWriter(state_path) as writer:
+            for name, code, shape, view, kv_slice_len, extra in tensor_plan:
+                pad = (-offset) % 16
+                if pad:
+                    writer.write(b"\x00" * pad)
+                    offset += pad
+                mv = _snapshot_to_bytes_view(code, view, kv_slice_len)
+                n = len(mv)
+                rec: dict[str, Any] = {
+                    "name": name,
+                    "dtype": code,
+                    "shape": shape,
+                    "offset": offset,
+                    "nbytes": n,
+                }
+                if extra:
+                    rec.update(extra)
+                tensors_meta.append(rec)
+                writer.write(mv)
+                offset += n
+
+            payload_bytes = offset
+            padded_bytes = max(PAGE, _align_up(payload_bytes, PAGE))
+            if padded_bytes > payload_bytes:
+                writer.write(b"\x00" * (padded_bytes - payload_bytes))
+            state_sha256 = writer.hexdigest()
+
         _write_atomic_bytes(tokens_path, tokens_arr.tobytes())
 
         now = time.time()
