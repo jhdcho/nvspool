@@ -138,6 +138,11 @@ def _default_download(repo_id, local_dir, revision=None):
     return snapshot_download(repo_id=repo_id, local_dir=str(local_dir), revision=revision)
 
 
+def _default_fetch_mtp(out_dir, *, log=print):
+    from nvspool.qwen4_fast.mtp_fetch import fetch_and_quantize_qwen4_mtp
+    return fetch_and_quantize_qwen4_mtp(out_dir, log=log)
+
+
 def pull(
     model,
     *,
@@ -150,8 +155,10 @@ def pull(
     keep_download=False,
     download_only=False,
     force_download=False,
+    with_mtp=False,
     search_roots=None,
     download_fn=_default_download,
+    fetch_mtp_fn=None,
     free_gb_fn=_free_gb,
     log=print,
 ):
@@ -159,6 +166,8 @@ def pull(
     p = resolve(model)
     if storage_mode not in storage.STORAGES:
         raise SystemExit(f"--storage {storage_mode!r}: use fast or shared")
+    if with_mtp and p.name != "qwen4-35b":
+        raise SystemExit(f"--with-mtp is supported for qwen4-35b only (got {p.name!r})")
 
     explicit_selector = bool(repo or revision or force_download)
     out_dir = Path(store_dir or storage.default_dir(p, storage_mode)).expanduser()
@@ -170,6 +179,8 @@ def pull(
                 "--repo, --revision, or --force-download"
             )
         log(f"{p.name}: {storage_mode} copy already ready at {out_dir}")
+        if with_mtp:
+            (fetch_mtp_fn or _default_fetch_mtp)(out_dir, log=log)
         return str(out_dir)
 
     src = None
@@ -202,6 +213,8 @@ def pull(
         src = dl_dir
 
     if download_only:
+        if with_mtp:
+            (fetch_mtp_fn or _default_fetch_mtp)(src, log=log)
         log(f"downloaded standard checkpoint to {src}")
         return str(src)
 
@@ -210,6 +223,9 @@ def pull(
     if owned_dl_dir and storage_mode == "fast" and not keep_download:
         shutil.rmtree(src, ignore_errors=True)
         log(f"removed temporary download {src} (use --keep-download to keep both)")
+
+    if with_mtp:
+        (fetch_mtp_fn or _default_fetch_mtp)(ready, log=log)
 
     log(f"ready: {ready} ({storage.kind(ready)} copy)")
     return ready
@@ -235,6 +251,8 @@ def main(argv):
     ap.add_argument("--keep-download", action="store_true", help="fast: keep the downloaded checkpoint after packing")
     ap.add_argument("--download-only", action="store_true", help="download the standard checkpoint without packing or indexing")
     ap.add_argument("--force-download", action="store_true", help="download from Hugging Face even if a local copy exists")
+    ap.add_argument("--with-mtp", action="store_true",
+                    help="qwen4-35b: also HTTP-Range fetch and Q4-quantize the ~0.45 GiB MTP sidecar (mtp_q4.safetensors)")
     ap.add_argument("--find", action="store_true", help="only list existing local copies (LM Studio / HF cache) and exit")
     a = ap.parse_args(argv)
 
@@ -259,4 +277,5 @@ def main(argv):
         keep_download=a.keep_download,
         download_only=a.download_only,
         force_download=a.force_download,
+        with_mtp=a.with_mtp,
     )

@@ -27,7 +27,7 @@ def model_dir(value):
     return str(p if p.is_absolute() else home() / p)
 # every strategy tag any profile may offer; a profile lists its own in `strategies`.
 # topN reads the router's top N picks (Qwen and Gemma pick 8; GLM picks 4, so it offers top2).
-STRATEGIES = ("exact", "top6", "top4", "top2", "fill71")
+STRATEGIES = ("exact", "top6", "top4", "top2", "fill71", "top4fast", "exactfast", "exactfast-mtp", "turbo")
 TIER_CAP = {10: 71, 15: 136}      # Qwen3.6-35B-A3B; the default for profiles without `tiers`
 
 
@@ -101,19 +101,27 @@ def list_names(profiles=PROFILES):
     return list(tomllib.loads(Path(profiles).read_text()))
 
 
-def format_models_help(profiles=PROFILES):
+def format_models_help(profiles=PROFILES, *, show_all=False):
     """Formatted summary of available profiles, RAM tiers, and strategies for CLI --help."""
-    lines = ["available models (profile[:strategy]):"]
+    lines = ["available models (bare name = everyday <10 GB default; :turbo = ~20 GB high-speed):"]
     for name in list_names(profiles):
         p = resolve(name, profiles=profiles)
         tiers = ", ".join(f"{gb} GB" for gb in sorted(p.tiers))
-        strats = ", ".join(f"{s} (default)" if s == p.strategy else s for s in p.strategies)
-        lines.append(f"  {name:14s}  tiers: {tiers:16s}  strategies: {strats}")
+        if show_all:
+            strats = ", ".join(f"{s} (default)" if s == p.strategy else s for s in p.strategies)
+            lines.append(f"  {name:14s}  tiers: {tiers:16s}  strategies: {strats}")
+        else:
+            modes = [f"{name} (<10 GB default)"]
+            if "turbo" in p.strategies:
+                modes.append(f"{name}:turbo (~20 GB, MTP)")
+            lines.append(f"  {name:14s}  tiers: {tiers:16s}  modes: {', '.join(modes)}")
+    lines.append(f"  {'qwen38-27b':14s}  tiers: {'16–18 GB (128k)':16s}  modes: qwen38-27b (lossless dense default)")
     lines.append("examples:")
-    lines.append("  nvspool run qwen36-35b:top4")
+    lines.append("  nvspool app qwen4-35b                           # <10 GB default")
+    lines.append("  nvspool app qwen4-35b:turbo                     # ~20–24 GB, 106–121 tok/s up to 128k (MTP)")
+    lines.append("  nvspool app qwen38-27b                          # 16–18 GB lossless dense through 128k")
     lines.append("  nvspool app gemma4-26b --ram-gb 6")
-    lines.append("  nvspool app qwen36-35b:exact --ram-gb 15")
-    lines.append("  nvspool models                                  # list profiles and ready local copies")
+    lines.append("  nvspool models --all                            # show all advanced/legacy strategy tags")
     return "\n".join(lines)
 
 

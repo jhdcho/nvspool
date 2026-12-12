@@ -1,10 +1,12 @@
 """nvspool <command>   (or python -m nvspool <command>)
 
-    models [--models-dir DIR]     list supported model profiles, RAM tiers, strategies, and local copies
-    pull [model]                  download (or locate) a 4-bit MLX checkpoint and set up fast or shared storage
+    models [--all] [--models-dir DIR]
+                                  list supported models, RAM tiers, modes (:turbo / --all), and local copies
+    pull [model] [--with-mtp]     download (or locate) a 4-bit MLX checkpoint and set up fast or shared storage
     run [model[:strategy]]        CLI: interactive terminal chat (/set strategy, /stats, /clear, /bye)
-    app [model[:strategy]]        Baseline web app: starts the local server and opens http://127.0.0.1:11500/
-    serve [model[:strategy]]      OpenAI-compatible server on 127.0.0.1 (also serves the baseline web UI at /)
+    app [model[:strategy]]        Web app: starts the local server and opens http://127.0.0.1:11500/
+                                  (routes qwen4-35b:turbo -> qwen4-fast, qwen38-27b -> dense automatically)
+    serve [model[:strategy]]      OpenAI-compatible server on 127.0.0.1 (also serves the web UI at /)
         pull, run, app, serve: --storage fast (default) | shared, --from <checkpoint or copy>,
         --store-dir <dir>, --side   (see src/nvspool/storage.py)
     ps [--port 11500]             what the running server holds, and its last request
@@ -13,32 +15,210 @@
     index <checkpoint> <out> [--side]  like pack, but no experts.bin: experts stream from the checkpoint
                                   (the shared copy); --side also packs scales and biases (~6%) into side.bin
     verify <packed>               40 random records against the source
+    dense <subcommand>            lossless 4-bit dense runtime (pack, verify, run, serve, app)
+    qwen4-fast [fetch-mtp|flags]  accelerated Qwen4-35B-A3B server (turbo, top4fast, exactfast, top4)
 """
 
 import argparse
+from pathlib import Path
 import sys
+
+_QWEN4_FAST_TAGS = frozenset({"turbo", "top4fast", "exactfast", "exactfast-mtp"})
+_VALUE_FLAGS = frozenset({
+    "--host",
+    "--port",
+    "--store-dir",
+    "--context",
+    "--mtp-weights",
+    "--prefix-cache-dir",
+    "--prefix-max-cache-gb",
+    "--cache-limit-mb",
+    "--threads",
+    "--thinking-temp",
+    "--thinking-top-p",
+    "--thinking-rep-penalty",
+    "--ram-gb",
+    "--cap",
+    "--path",
+    "--storage",
+    "--from",
+    "--models-dir",
+    "--max-batch",
+    "--kv-budget-mb",
+    "--max-pad-waste-mb",
+    "--fr-spec",
+    "--blocked-qsdpa-mb",
+    "--name",
+})
+
+
+def _extract_model_arg(argv):
+    """Return ``(model_arg, remaining_argv)`` extracting the first positional argument."""
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            break
+        if tok.startswith("-"):
+            if "=" not in tok and tok in _VALUE_FLAGS:
+                i += 2
+            else:
+                i += 1
+            continue
+        return tok, list(argv[:i]) + list(argv[i + 1 :])
+    return None, list(argv)
+
+
+def _route_app_or_serve(cmd, rest):
+    """Route ``qwen4-35b:turbo`` (and fast aliases) -> ``qwen4_fast`` and ``qwen38-27b`` -> ``dense``."""
+    model_arg, flags = _extract_model_arg(rest)
+    if not model_arg:
+        return None
+
+    base, sep, tag = model_arg.partition(":")
+
+    if base == "qwen4-35b" and sep and tag in _QWEN4_FAST_TAGS:
+        q4_args = ["--preset", tag]
+        keep_value = {
+            "--host",
+            "--port",
+            "--store-dir",
+            "--context",
+            "--mtp-weights",
+            "--prefix-cache-dir",
+            "--prefix-max-cache-gb",
+            "--cache-limit-mb",
+            "--threads",
+            "--thinking-temp",
+            "--thinking-top-p",
+            "--thinking-rep-penalty",
+        }
+        keep_bool = {"--no-prefix-cache", "--dry-run", "--skip-self-check", "--open-browser"}
+        is_dry_run = False
+        i = 0
+        while i < len(flags):
+            tok = flags[i]
+            flag_name, has_eq, _ = tok.partition("=")
+            if flag_name in keep_value:
+                if has_eq:
+                    q4_args.append(tok)
+                    i += 1
+                elif i + 1 < len(flags):
+                    q4_args.extend([tok, flags[i + 1]])
+                    i += 2
+                else:
+                    i += 1
+            elif flag_name in keep_bool:
+                if flag_name == "--dry-run":
+                    is_dry_run = True
+                q4_args.append(tok)
+                i += 1
+            else:
+                if not has_eq and flag_name in _VALUE_FLAGS and i + 1 < len(flags):
+                    i += 2
+                else:
+                    i += 1
+        if cmd == "app" and not is_dry_run and "--open-browser" not in q4_args:
+            q4_args.append("--open-browser")
+        return ("qwen4-fast", q4_args)
+
+    if base == "qwen38-27b":
+        from nvspool.profile import home
+
+        store_dir = None
+        dense_flags = []
+        keep_value = {
+            "--host",
+            "--port",
+            "--context",
+            "--fr-spec",
+            "--blocked-qsdpa-mb",
+            "--prefix-cache-dir",
+            "--name",
+        }
+        i = 0
+        while i < len(flags):
+            tok = flags[i]
+            flag_name, has_eq, eq_val = tok.partition("=")
+            if flag_name in ("--store-dir", "--from"):
+                if has_eq:
+                    store_dir = eq_val
+                    i += 1
+                elif i + 1 < len(flags):
+                    store_dir = flags[i + 1]
+                    i += 2
+                else:
+                    i += 1
+            elif flag_name in keep_value:
+                if has_eq:
+                    dense_flags.append(tok)
+                    i += 1
+                elif i + 1 < len(flags):
+                    dense_flags.extend([tok, flags[i + 1]])
+                    i += 2
+                else:
+                    i += 1
+            else:
+                if not has_eq and flag_name in _VALUE_FLAGS and i + 1 < len(flags):
+                    i += 2
+                else:
+                    i += 1
+        if not store_dir:
+            store_dir = str(home() / "models" / "qwen38-27b")
+        return ("dense", [cmd, store_dir, *dense_flags])
+
+    return None
 
 
 def _models_main(argv):
-    from nvspool.profile import list_names, resolve
+    from nvspool.profile import home, list_names, resolve
     from nvspool.storage import discover_stores
 
-    ap = argparse.ArgumentParser(prog="nvspool models",
-                                 description="List supported model profiles, RAM tiers, strategies, and ready local stores.")
-    ap.add_argument("--models-dir", action="append", default=[], metavar="DIR",
-                    help="extra directory to scan for ready fast/shared model stores (repeatable)")
+    ap = argparse.ArgumentParser(
+        prog="nvspool models",
+        description="List supported models, RAM tiers, modes, and ready local stores.",
+    )
+    ap.add_argument(
+        "--all",
+        action="store_true",
+        dest="show_all",
+        help="show all advanced and legacy strategy tags",
+    )
+    ap.add_argument(
+        "--models-dir",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="extra directory to scan for ready fast/shared model stores (repeatable)",
+    )
     a = ap.parse_args(argv)
     ready = discover_stores(models_dirs=a.models_dir)
     for name in list_names():
         p = resolve(name)
         tiers = ", ".join(f"{gb} GB" for gb in sorted(p.tiers))
-        strats = ", ".join(f"{s}*" if s == p.strategy else s for s in p.strategies)
         size = f"{p.size_gb:.1f} GB" if p.size_gb else "-"
         loc = ready.get(name)
         status = f"ready ({loc['storage']}: {loc['store']})" if loc else "not set up"
-        print(f"{name:14s}  {size:8s}  tiers: {tiers:15s}  strategies: {strats}")
+        if a.show_all:
+            strats = ", ".join(f"{s}*" if s == p.strategy else s for s in p.strategies)
+            print(f"{name:14s}  {size:8s}  tiers: {tiers:15s}  strategies: {strats}")
+        else:
+            modes = [f"{name} (<10 GB default)"]
+            if "turbo" in p.strategies:
+                modes.append(f"{name}:turbo (~20 GB, MTP)")
+            print(f"{name:14s}  {size:8s}  tiers: {tiers:15s}  modes: {', '.join(modes)}")
         print(f"{'':14s}  repo: {p.repo or '-'}  |  {status}")
-    print("\n* default strategy. Pass <profile>:<strategy> to run, app, or serve (e.g. qwen36-35b:exact).")
+
+    dense_dir = home() / "models" / "qwen38-27b"
+    dense_status = f"ready (dense: {dense_dir})" if (dense_dir / "manifest.json").is_file() else "not set up"
+    print(f"{'qwen38-27b':14s}  {'15.7 GB':8s}  tiers: {'16-18 GB (128k)':15s}  modes: qwen38-27b (lossless dense)")
+    print(f"{'':14s}  command: nvspool dense  |  {dense_status}")
+
+    if a.show_all:
+        print("\n* default strategy. Pass <profile>:<strategy> to run, app, or serve (e.g. qwen4-35b:turbo).")
+    else:
+        print("\nBare name = everyday <10 GB default; add :turbo where available for ~20 GB high-speed mode.")
+        print("Run `nvspool models --all` to list all advanced and legacy strategy tags.")
 
 
 def main(argv):
@@ -72,15 +252,31 @@ def main(argv):
     elif cmd == "run":
         from nvspool.chat import main as run
         run(rest)
-    elif cmd == "app":
-        from nvspool.serve import app_main
-        app_main(rest)
-    elif cmd == "serve":
-        from nvspool.serve import main as serve
-        serve(rest)
+    elif cmd in ("app", "serve"):
+        routed = _route_app_or_serve(cmd, rest)
+        if routed is not None:
+            target, routed_args = routed
+            if target == "qwen4-fast":
+                from nvspool.qwen4_fast.cli import main as qwen4_fast
+                raise SystemExit(qwen4_fast(routed_args))
+            if target == "dense":
+                from nvspool.dense.cli import main as dense
+                raise SystemExit(dense(routed_args))
+        if cmd == "app":
+            from nvspool.serve import app_main
+            app_main(rest)
+        else:
+            from nvspool.serve import main as serve
+            serve(rest)
     elif cmd == "ps":
         from nvspool.serve import ps_main
         ps_main(rest)
+    elif cmd == "dense":
+        from nvspool.dense.cli import main as dense
+        raise SystemExit(dense(rest))
+    elif cmd == "qwen4-fast":
+        from nvspool.qwen4_fast.cli import main as qwen4_fast
+        raise SystemExit(qwen4_fast(rest))
     else:
         raise SystemExit(f"unknown command {cmd!r}\n{__doc__}")
 
