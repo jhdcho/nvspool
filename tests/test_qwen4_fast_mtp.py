@@ -543,7 +543,13 @@ class TestQwen4FastPortable(unittest.TestCase):
             nv_main.main(["run", "qwen4-35b:turbo"])
         self.assertIn("nvspool app qwen4-35b:turbo", str(ctx_run.exception))
 
-        # #12 & #13: available() exposes exactfast/exactfast-mtp aliases & explicit temperature=0 stays greedy
+        # #12 & #13 & Pass-2: available() exposes API-accepted aliases (excluding "default"),
+        # explicit temperature=0 stays greedy, unsupported routing flags rejected, SKIP_FILES includes mtp_q4
+        from nvspool.inspect import SKIP_FILES
+        from nvspool.profile import split_name
+        from nvspool.qwen4_fast.cli import _ThinkStreamSplitter as _Q4Splitter
+
+        self.assertIn("mtp_q4.safetensors", SKIP_FILES)
         eng = Qwen4WebEngine(
             store_dir=Path("/tmp/nonexistent-store"),
             mtp_weights_path=None,
@@ -553,13 +559,34 @@ class TestQwen4FastPortable(unittest.TestCase):
         )
         worker = _MainThreadWorker(eng)
         avail = worker.available()["qwen4-35b"]
-        for alias in ALL_PRESET_CHOICES:
-            self.assertIn(alias, avail["strategies"])
+        self.assertNotIn("default", avail["strategies"])
+        for alias in avail["strategies"]:
+            self.assertEqual(split_name(f"qwen4-35b:{alias}"), ("qwen4-35b", alias))
+        for expected in ("turbo", "top4fast", "top4", "exactfast", "exactfast-mtp"):
+            self.assertIn(expected, avail["strategies"])
         self.assertEqual(_inject_omitted_thinking_defaults({"thinking": True, "temperature": 0}, eng)["temperature"], 0)
         self.assertAlmostEqual(
             _inject_omitted_thinking_defaults({"thinking": True}, eng)["temperature"],
             eng.thinking_temp,
         )
+        # Pass-2: unsupported memory overrides rejected on accelerated & dense routes
+        with self.assertRaises(SystemExit):
+            nv_main._route_app_or_serve("app", ["qwen4-35b:turbo", "--ram-gb", "10"])
+        with self.assertRaises(SystemExit):
+            nv_main._route_app_or_serve("app", ["qwen38-27b", "--ram-gb", "8"])
+        # Pass-2: completed tool_call span streaming preserves trailing visible text
+        q4_stream: list[str] = []
+        q4_sp = _Q4Splitter(prompt_ends_in_think=False, on_reasoning=None, on_text=q4_stream.append)
+        q4_sp.update("Before<tool_call>{\"name\":\"x\"}</tool_call>After text")
+        q4_sp.finalize("Before<tool_call>{\"name\":\"x\"}</tool_call>After text")
+        self.assertEqual("".join(q4_stream), "BeforeAfter text")
+        # Pass-2: nvspool run qwen38-27b --store-dir forwards store path as positional arg
+        captured_dense: list[list[str]] = []
+        with mock.patch("nvspool.dense.cli.main", side_effect=lambda argv: (captured_dense.append(argv), 0)[1]):
+            with self.assertRaises(SystemExit) as ctx_d:
+                nv_main.main(["run", "qwen38-27b", "--store-dir", "/tmp/custom-dense", "--max-tokens", "16"])
+            self.assertEqual(ctx_d.exception.code, 0)
+        self.assertEqual(captured_dense, [["run", "/tmp/custom-dense", "--max-tokens", "16"]])
 
     def test_main_routing_and_models_all_flag(self) -> None:
         from nvspool import __main__ as nv_main

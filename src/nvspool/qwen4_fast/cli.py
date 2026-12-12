@@ -215,6 +215,7 @@ class _ThinkStreamSplitter:
                     reasoning_now = full_decoded[s_idx + 7 : e_idx]
                     content_now = (full_decoded[:s_idx] + full_decoded[e_idx + 8 :]).lstrip("\n")
 
+        content_now = re.sub(r"<tool_call>.*?</tool_call>", "", content_now, flags=re.DOTALL)
         tc_idx = content_now.find("<tool_call>")
         if tc_idx != -1:
             content_now = content_now[:tc_idx]
@@ -262,7 +263,7 @@ class _ThinkStreamSplitter:
             if self.on_reasoning is not None:
                 self.on_reasoning(delta)
 
-        visible_final = content_final
+        visible_final = re.sub(r"<tool_call>.*?</tool_call>", "", content_final, flags=re.DOTALL)
         tc_idx = visible_final.find("<tool_call>")
         if tc_idx != -1:
             visible_final = visible_final[:tc_idx].rstrip()
@@ -809,7 +810,7 @@ class Qwen4WebEngine:
                                     recent_tokens=generated[-256:] if eff_rep_pen > 1.0 else None,
                                     rng=rng,
                                 )
-                                if (eff_temp > 0.0 and rng is not None)
+                                if ((eff_temp > 0.0 and rng is not None) or eff_rep_pen > 1.0)
                                 else int(mx.argmax(logits[0, -1]).item())
                             )
                             rt.end_token()
@@ -914,15 +915,20 @@ class _MainThreadWorker:
     def submit(self, job: Any) -> None:
         self.jobs.put(job)
 
+    def stop(self) -> None:
+        """Signal ``serve_forever()`` to exit cleanly."""
+        self.jobs.put(None)
+
     def available(self) -> dict[str, Any]:
         p = self.engine.p
+        api_strategies = [s for s in ALL_PRESET_CHOICES if s != "default"]
         return {
             p.name: {
                 "name": p.name,
                 "store": str(p.packed),
                 "storage": "fast",
                 "default_strategy": DEFAULT_PRESET,
-                "strategies": list(ALL_PRESET_CHOICES),
+                "strategies": api_strategies,
                 "model_names": p.model_names(),
                 "ram_gb": p.ram_gb,
                 "tiers": sorted(p.tiers),
@@ -1064,8 +1070,8 @@ def _create_qwen4_app(worker: _MainThreadWorker) -> Any:
     app = nvspool_serve.create_app(worker)
 
     class _ThinkingDefaultsMiddleware:
-        def __init__(self, inner: Any) -> None:
-            self.inner = inner
+        def __init__(self, app: Any) -> None:
+            self.app = app
 
         async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
             if (
@@ -1098,9 +1104,9 @@ def _create_qwen4_app(worker: _MainThreadWorker) -> Any:
                         return {"type": "http.request", "body": patched, "more_body": False}
                     return await receive()
 
-                await self.inner(scope, _replay_receive, send)
+                await self.app(scope, _replay_receive, send)
                 return
-            await self.inner(scope, receive, send)
+            await self.app(scope, receive, send)
 
     app.add_middleware(_ThinkingDefaultsMiddleware)
     return app
@@ -1266,7 +1272,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     server = uvicorn.Server(config)
     server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
 
-    http_thread = threading.Thread(target=server.run, daemon=True, name="uvicorn-http")
+    http_err: list[BaseException] = []
+
+    def _run_http() -> None:
+        try:
+            server.run()
+        except BaseException as exc:  # noqa: BLE001
+            http_err.append(exc)
+        finally:
+            worker.stop()
+
+    http_thread = threading.Thread(target=_run_http, daemon=True, name="uvicorn-http")
     http_thread.start()
 
     url = f"http://{args.host}:{args.port}"
@@ -1281,13 +1297,20 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         threading.Timer(0.6, webbrowser.open, args=(f"{url}/",)).start()
 
+    interrupted = False
     try:
         worker.serve_forever()
     except KeyboardInterrupt:
-        pass
+        interrupted = True
     finally:
+        started_ok = bool(getattr(server, "started", False))
         server.should_exit = True
+        http_thread.join(timeout=5.0)
         engine.close()
+    if http_err:
+        raise http_err[0]
+    if not interrupted and not started_ok:
+        raise RuntimeError(f"HTTP server failed to start on {url}")
     return 0
 
 

@@ -161,10 +161,10 @@ def _route_app_or_serve(cmd, rest):
                 q4_args.append(tok)
                 i += 1
             else:
-                if not has_eq and flag_name in _VALUE_FLAGS and i + 1 < len(flags):
-                    i += 2
-                else:
-                    i += 1
+                raise SystemExit(
+                    f"{model_arg}: unsupported option {flag_name!r} "
+                    f"(presets use a fixed RAM/cap configuration; run 'nvspool {cmd} {model_arg} --help' for supported flags)"
+                )
 
         resolved_store = explicit_store_dir
         if from_path is not None:
@@ -248,10 +248,11 @@ def _route_app_or_serve(cmd, rest):
                 else:
                     i += 1
             else:
-                if not has_eq and flag_name in _VALUE_FLAGS and i + 1 < len(flags):
-                    i += 2
-                else:
-                    i += 1
+                raise SystemExit(
+                    f"{model_arg}: unsupported option {flag_name!r} "
+                    f"(dense runtime uses a single lossless 16-18 GB configuration; "
+                    f"run 'nvspool {cmd} qwen38-27b --help' for supported flags)"
+                )
         if not store_dir:
             for root in models_dirs:
                 cand = Path(root).expanduser() / "qwen38-27b"
@@ -363,7 +364,44 @@ def main(argv):
                     raise SystemExit(dense(["run", "--help"]))
                 from nvspool.dense.cli import main as dense
                 from nvspool.profile import home
-                raise SystemExit(dense(["run", str(home() / "models" / "qwen38-27b"), *run_flags]))
+
+                store_dir = None
+                models_dirs = []
+                dense_run_flags = []
+                i = 0
+                while i < len(run_flags):
+                    tok = run_flags[i]
+                    flag_name, has_eq, eq_val = tok.partition("=")
+                    if flag_name in ("--store-dir", "--from"):
+                        if has_eq:
+                            store_dir = eq_val
+                            i += 1
+                        elif i + 1 < len(run_flags):
+                            store_dir = run_flags[i + 1]
+                            i += 2
+                        else:
+                            raise SystemExit(f"qwen38-27b: {flag_name} requires a path argument")
+                    elif flag_name == "--models-dir":
+                        if has_eq:
+                            models_dirs.append(eq_val)
+                            i += 1
+                        elif i + 1 < len(run_flags):
+                            models_dirs.append(run_flags[i + 1])
+                            i += 2
+                        else:
+                            raise SystemExit("qwen38-27b: --models-dir requires a directory argument")
+                    else:
+                        dense_run_flags.append(tok)
+                        i += 1
+                if not store_dir:
+                    for root in models_dirs:
+                        cand = Path(root).expanduser() / "qwen38-27b"
+                        if (cand / "manifest.json").is_file():
+                            store_dir = str(cand)
+                            break
+                if not store_dir:
+                    store_dir = str(home() / "models" / "qwen38-27b")
+                raise SystemExit(dense(["run", store_dir, *dense_run_flags]))
         from nvspool.chat import main as run
         run(rest)
     elif cmd in ("app", "serve"):

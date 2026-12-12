@@ -14,7 +14,7 @@ from pathlib import Path
 
 DTYPE_BYTES = {"U32": 4, "U8": 1, "I8": 1, "BF16": 2, "F16": 2, "F32": 4, "I32": 4, "U16": 2, "I64": 8}
 PAGE = 16384
-SKIP_FILES = ("mtp.safetensors",)  # multi-token-prediction head: off in this runtime
+SKIP_FILES = ("mtp.safetensors", "mtp_q4.safetensors")  # multi-token-prediction head: off in this runtime
 SKIP_MTP_PREFIXES = ("mtp.", "model.mtp.")
 SKIP_PREFIXES = ("vision_tower.", "model.visual.", "model.vision_tower.", "embed_vision.",
                  "multi_modal_projector.", "audio_tower.", "embed_audio.")  # text only; mlx-lm's sanitize drops these too

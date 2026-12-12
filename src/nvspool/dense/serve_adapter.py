@@ -161,14 +161,15 @@ class _ThinkStreamSplitter:
                     reasoning_now = full_decoded[s_idx + 7 : e_idx]
                     content_now = (full_decoded[:s_idx] + full_decoded[e_idx + 8 :]).lstrip("\n")
 
-        # Never stream raw `<tool_call>...` markup into visible assistant text.
+        # Remove completed `<tool_call>...</tool_call>` spans and withhold any incomplete span.
         ts = self.tool_start
-        ts_len = len(ts)
+        ts_end = ts.replace("<", "</", 1) if ts.startswith("<") else "</tool_call>"
+        content_now = re.sub(re.escape(ts) + r".*?" + re.escape(ts_end), "", content_now, flags=re.DOTALL)
         tc_idx = content_now.find(ts)
         if tc_idx != -1:
             content_now = content_now[:tc_idx]
-        elif len(content_now) > ts_len:
-            content_now = content_now[:-ts_len]
+        elif len(content_now) > len(ts):
+            content_now = content_now[: -len(ts)]
         else:
             content_now = ""
 
@@ -211,8 +212,10 @@ class _ThinkStreamSplitter:
             if self.on_reasoning is not None:
                 self.on_reasoning(delta)
 
-        visible_final = content_final
-        tc_idx = visible_final.find(self.tool_start)
+        ts = self.tool_start
+        ts_end = ts.replace("<", "</", 1) if ts.startswith("<") else "</tool_call>"
+        visible_final = re.sub(re.escape(ts) + r".*?" + re.escape(ts_end), "", content_final, flags=re.DOTALL)
+        tc_idx = visible_final.find(ts)
         if tc_idx != -1:
             visible_final = visible_final[:tc_idx].rstrip()
         if len(visible_final) > len(self._emitted_content):
@@ -388,7 +391,7 @@ class DenseServeEngine:
         rt = self.runtime
         tok = self.tokenizer
         enable_thinking = True if thinking is None else bool(thinking)
-        if reasoning_effort == "none":
+        if isinstance(reasoning_effort, str) and reasoning_effort.strip().lower() in ("none", "off"):
             enable_thinking = False
         eff_temp = max(0.0, float(temperature or 0.0))
         eff_top_p = 1.0 if top_p is None else float(top_p)
@@ -534,8 +537,6 @@ class DenseServeEngine:
                             splitter.update(full_decoded)
                             break
                         splitter.update(full_decoded)
-                        if len(generated) >= cap:
-                            break
                         continue
 
                     eff_max_d = min(rt.max_draft_depth, remaining - 1) if rt.adaptive_mtp else d
@@ -823,7 +824,17 @@ def serve_dense(
     server = uvicorn.Server(config)
     server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
 
-    http_thread = threading.Thread(target=server.run, daemon=True, name="uvicorn-http")
+    http_err: list[BaseException] = []
+
+    def _run_http() -> None:
+        try:
+            server.run()
+        except BaseException as exc:  # noqa: BLE001
+            http_err.append(exc)
+        finally:
+            worker.stop()
+
+    http_thread = threading.Thread(target=_run_http, daemon=True, name="uvicorn-http")
     http_thread.start()
 
     url = f"http://{host}:{port}"
@@ -839,11 +850,18 @@ def serve_dense(
 
         webbrowser.open(f"{url}/")
 
+    interrupted = False
     try:
         worker.serve_forever()
     except KeyboardInterrupt:
-        pass
+        interrupted = True
     finally:
+        started_ok = bool(getattr(server, "started", False))
         server.should_exit = True
+        http_thread.join(timeout=5.0)
         engine.close()
+    if http_err:
+        raise http_err[0]
+    if not interrupted and not started_ok:
+        raise RuntimeError(f"HTTP server failed to start on {url}")
     return 0

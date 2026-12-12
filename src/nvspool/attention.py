@@ -68,9 +68,9 @@ def blocked_sdpa(queries, keys, values, cache, scale, mask, sinks=None, _first_c
     Lk = keys[0].shape[2] if is_quant else keys.shape[2]
     bps = QUANT_BYTES_PER_SCORE if is_quant else BYTES_PER_SCORE
     if (budget is None or Lq == 1 or sinks is not None
-            or H * Lq * Lk * bps <= budget or (_first_chunk_stock and Lk <= Lq)):
+            or B * H * Lq * Lk * bps <= budget or (_first_chunk_stock and Lk <= Lq)):
         return _STOCK(queries, keys, values, cache=cache, scale=scale, mask=mask, sinks=sinks)
-    rows = max(MIN_ROWS, budget // (H * Lk * bps))
+    rows = max(MIN_ROWS, budget // max(1, B * H * Lk * bps))
     if rows >= Lq:
         return _STOCK(queries, keys, values, cache=cache, scale=scale, mask=mask, sinks=sinks)
     off = Lk - Lq                      # queries are the last Lq positions of the keys
@@ -81,6 +81,8 @@ def blocked_sdpa(queries, keys, values, cache, scale, mask, sinks=None, _first_c
             end, m = off + b, mask
         elif mask is None:
             end, m = Lk, None
+        elif getattr(mask, "ndim", 0) >= 2 and mask.shape[-2] == 1:
+            end, m = Lk, mask
         else:
             end, m = Lk, mask[..., a:b, :]
         if is_quant:

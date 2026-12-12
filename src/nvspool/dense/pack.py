@@ -115,7 +115,7 @@ class _SourceCheckpointIndex:
         self.other_keys: list[str] = []
 
         st_files = sorted(
-            p for p in self.root.glob("*.safetensors") if p.name != "mtp.safetensors"
+            p for p in self.root.glob("*.safetensors") if p.name not in ("mtp.safetensors", "mtp_q4.safetensors")
         )
         if not st_files:
             raise FileNotFoundError(f"No .safetensors files found in {self.root}")

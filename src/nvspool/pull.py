@@ -220,6 +220,13 @@ def pull(
 
     ready = storage.ensure(p, storage=storage_mode, src=str(src), out=str(out_dir), side=side, log=log)
 
+    # Preserve an MTP sidecar previously downloaded into src via `--download-only --with-mtp`
+    for mtp_name in ("mtp_q4.safetensors", "mtp_manifest.json"):
+        src_mtp = Path(src) / mtp_name
+        dst_mtp = Path(ready) / mtp_name
+        if src_mtp.is_file() and not dst_mtp.is_file():
+            shutil.copy2(src_mtp, dst_mtp)
+
     if owned_dl_dir and storage_mode == "fast" and not keep_download:
         shutil.rmtree(src, ignore_errors=True)
         log(f"removed temporary download {src} (use --keep-download to keep both)")

@@ -623,15 +623,43 @@ class TestDenseCoreModules(unittest.TestCase):
         with self.assertRaises(ValueError):
             eng.complete([{"role": "user", "content": " ".join(["a"] * 12)}], max_tokens=4)
 
-        # #2: Non-MTP fallback must decode all 5 requested tokens (not stop after token #2!)
+        # #2: Non-MTP fallback must decode all 5 requested tokens AND report finish_reason="length"
         res = eng.complete([{"role": "user", "content": "hi there"}], max_tokens=5, temperature=0.0)
         self.assertEqual(res["usage"]["completion_tokens"], 5)
+        self.assertEqual(res["finish_reason"], "length")
 
-        # #15: Nonzero temperature honors sampling (seeded deterministic)
+        # #15: Nonzero temperature honors sampling (seeded deterministic) & finish_reason="length"
         r_a = eng.complete([{"role": "user", "content": "hi"}], max_tokens=6, temperature=1.0, top_p=0.95, seed=42)
         r_b = eng.complete([{"role": "user", "content": "hi"}], max_tokens=6, temperature=1.0, top_p=0.95, seed=42)
         self.assertEqual(r_a["content"], r_b["content"])
         self.assertEqual(r_a["usage"]["completion_tokens"], 6)
+        self.assertEqual(r_a["finish_reason"], "length")
+
+        # Pass-2 regressions: broadcast [B,1,1,Lk] mask in blocked_qsdpa, completed tool span streaming,
+        # and reasoning_effort="off"
+        from nvspool.dense.blocked_qsdpa import _slice_mask
+        from nvspool.dense.serve_adapter import _ThinkStreamSplitter
+
+        bcast_mask = mx.zeros((2, 1, 1, 128), dtype=mx.bool_)
+        end_k, m_sub = _slice_mask(bcast_mask, a=32, b=64, off=0, lk=128)
+        self.assertEqual(end_k, 128)
+        self.assertEqual(tuple(m_sub.shape), (2, 1, 1, 128))
+
+        streamed: list[str] = []
+        sp = _ThinkStreamSplitter(prompt_ends_in_think=False, on_text=streamed.append)
+        sp.update("Before<tool_call>{\"name\":\"x\"}</tool_call>After some more text here")
+        sp.finalize("Before<tool_call>{\"name\":\"x\"}</tool_call>After some more text here")
+        self.assertEqual("".join(streamed), "BeforeAfter some more text here")
+
+        # reasoning_effort="off" disables thinking
+        seen_thinking: list[bool] = []
+        orig_fmt = eng._format_messages
+        def _capture_fmt(msgs, *, enable_thinking=True, tools=None):
+            seen_thinking.append(bool(enable_thinking))
+            return orig_fmt(msgs, enable_thinking=enable_thinking, tools=tools)
+        eng._format_messages = _capture_fmt
+        eng.complete([{"role": "user", "content": "hi"}], max_tokens=2, reasoning_effort="off")
+        self.assertEqual(seen_thinking, [False])
 
 
 # ---------------------------------------------------------------------------

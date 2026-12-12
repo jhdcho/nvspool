@@ -79,6 +79,8 @@ def _slice_mask(mask: Any, a: int, b: int, off: int, lk: int) -> tuple[int, Any]
         return off + b, mask
     if mask is None:
         return lk, None
+    if getattr(mask, "ndim", 0) >= 2 and int(mask.shape[-2]) == 1:
+        return lk, mask
     return lk, mask[..., a:b, :]
 
 
@@ -95,7 +97,7 @@ def blocked_scaled_dot_product_attention(
     STATE["calls"] += 1
     budget = STATE["budget_bytes"]
 
-    _, n_q_heads, l_q, _ = queries.shape
+    batch, n_q_heads, l_q, _ = queries.shape
     is_quant = hasattr(cache, "bits") and isinstance(keys, tuple)
     l_k = int(keys[0].shape[2]) if is_quant else int(keys.shape[2])
 
@@ -104,11 +106,11 @@ def blocked_scaled_dot_product_attention(
         budget is None
         or l_q <= 1
         or sinks is not None
-        or (n_q_heads * l_q * l_k * BYTES_PER_SCORE) <= budget
+        or (batch * n_q_heads * l_q * l_k * BYTES_PER_SCORE) <= budget
     ):
         return _STOCK_SDPA(queries, keys, values, cache=cache, scale=scale, mask=mask, sinks=sinks)
 
-    rows = max(MIN_QUERY_ROWS, int(budget // max(1, n_q_heads * l_k * BYTES_PER_SCORE)))
+    rows = max(MIN_QUERY_ROWS, int(budget // max(1, batch * n_q_heads * l_k * BYTES_PER_SCORE)))
     if rows >= l_q:
         return _STOCK_SDPA(queries, keys, values, cache=cache, scale=scale, mask=mask, sinks=sinks)
 
