@@ -498,6 +498,23 @@ class TestUnifiedServe(unittest.TestCase):
                     self.assertEqual(stat.S_IMODE((entry_dir / fname).stat().st_mode), 0o600)
                 self.assertEqual(stat.S_IMODE((root / "index.json").stat().st_mode), 0o600)
 
+    def test_fr_spec_rejects_negative_and_oob_permutation_ids(self) -> None:
+        import numpy as np
+        from nvspool.dense.fr_spec import load_fr_spec
+
+        with tempfile.TemporaryDirectory() as td:
+            bad_path = Path(td) / "bad_fr_spec.npz"
+            np.savez(
+                bad_path,
+                perm_to_orig=np.array([-1, 0], dtype=np.int32),
+                orig_to_perm=np.array([1, 0], dtype=np.int32),
+                shortlist_bitset=np.array([1], dtype=np.uint64),
+                shortlist_size=np.int32(1),
+                vocab_size=np.int32(2),
+            )
+            with self.assertRaises(ValueError):
+                load_fr_spec(bad_path)
+
 
 if __name__ == "__main__":
     unittest.main()

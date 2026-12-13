@@ -264,7 +264,15 @@ def load_fr_spec(path: str | Path) -> dict[str, Any]:
         )
     if shortlist_size <= 0 or shortlist_size > vocab_size:
         raise ValueError(f"Invalid shortlist_size={shortlist_size} for vocab_size={vocab_size}")
-    if not np.array_equal(orig_to_perm[perm_to_orig], np.arange(vocab_size, dtype=np.int32)):
+    expected_range = np.arange(vocab_size, dtype=np.int32)
+    if (
+        int(perm_to_orig.min()) < 0
+        or int(perm_to_orig.max()) >= vocab_size
+        or int(orig_to_perm.min()) < 0
+        or int(orig_to_perm.max()) >= vocab_size
+        or not np.array_equal(orig_to_perm[perm_to_orig], expected_range)
+        or not np.array_equal(perm_to_orig[orig_to_perm], expected_range)
+    ):
         raise ValueError(f"FR-Spec permutation in {target} is not a valid bijection")
     return {
         "perm_to_orig": perm_to_orig,
