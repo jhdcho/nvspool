@@ -31,6 +31,7 @@ size_gb = 31.3
 model_types = ["qwen4_moe", "qwen4_exp"]
 packed = "models/qwen4-35b"
 strategies = ["exact", "top6", "top4", "top2", "fill71"]
+accelerated_strategies = ["turbo", "top4fast", "exactfast", "exactfast-mtp"]
 strategy = "top4"
 ram_gb = 10
 tiers = { "10" = 71, "15" = 136 }
