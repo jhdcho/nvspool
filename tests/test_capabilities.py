@@ -599,12 +599,79 @@ def _test_webui_invariants():
     assert "resetConversation" not in sel_block, "switching models should retain chat context"
 
 
+def _test_repl_thinking_and_slug():
+    from nvspool import chat as chat_mod
+    from nvspool import pull as pull_mod
+    from nvspool.profile import Profile
+
+    class FakeReplEngine:
+        def __init__(self):
+            self.p = Profile(name="qwen4-35b", packed="/tmp/x", strategies=("exact", "top4"),
+                             thinking=False, context=8192, cap=35)
+            self.strategy = "top4"
+            self.calls = []
+            self.closed = False
+
+        def complete(self, messages, max_tokens=None, temperature=0.0, thinking=None,
+                     on_reasoning=None, on_text=None, **kw):
+            self.calls.append((list(messages), thinking, on_reasoning is not None))
+            if thinking and on_reasoning is not None:
+                on_reasoning("step 1")
+            if on_text is not None:
+                on_text("hello")
+            return {
+                "raw_text": "hello",
+                "stats": {"completion_tokens": 2, "decode_tok_s": 8.5, "prefilled_tokens": 4,
+                          "prompt_tokens": 4, "prefill_seconds": 0.2, "thinking": bool(thinking)},
+            }
+
+        def close(self):
+            self.closed = True
+
+    eng = FakeReplEngine()
+    inputs = iter([
+        "first turn",
+        "/set thinking on",
+        "second turn",
+        "/set thinking maybe",
+        "/set thinking off",
+        "third turn",
+        "/bye",
+    ])
+    written = []
+    chat_mod.repl(eng, read=lambda _p: next(inputs), write=written.append)
+    out = "".join(written)
+
+    assert "thinking off." in out and "/set thinking <on|off>" in out, out
+    assert "thinking on\n" in out and "thinking must be 'on' or 'off'" in out and "thinking off\n" in out, out
+    assert "[thinking]\nstep 1\n[answer]\nhello" in out, out
+    assert [(t, has_cb) for _, t, has_cb in eng.calls] == [
+        (False, False),
+        (True, True),
+        (False, False),
+    ], eng.calls
+
+    # Initial thinking=True override (equivalent to `nvspool run --thinking`)
+    eng2 = FakeReplEngine()
+    inputs2 = iter(["hi", "/bye"])
+    written2 = []
+    chat_mod.repl(eng2, read=lambda _p: next(inputs2), write=written2.append, thinking=True)
+    out2 = "".join(written2)
+    assert "thinking on." in out2 and "[thinking]\nstep 1\n[answer]\nhello" in out2, out2
+    assert eng2.calls[0][1] is True and eng2.calls[0][2] is True
+
+    # Pull checkpoint identity slug matches both -4bit and -4bit-text Qwen4 folders
+    assert pull_mod._identity_slug("mlx-community/Qwen4-35B-A3B-4bit-text") == "qwen4-35b-a3b"
+    assert pull_mod._identity_slug("mlx-community/Qwen4-35B-A3B-4bit") == "qwen4-35b-a3b"
+
+
 def main():
     _test_reasoning_parser()
     _test_files()
     _test_web_and_server()
     _test_context_length()
     _test_webui_invariants()
+    _test_repl_thinking_and_slug()
     print("test_capabilities: all passed")
 
 

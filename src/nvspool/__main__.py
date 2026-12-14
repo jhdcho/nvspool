@@ -3,7 +3,7 @@
     models [--all] [--models-dir DIR]
                                   list supported models, RAM tiers, modes (:turbo / --all), and local copies
     pull [model] [--with-mtp]     download (or locate) a 4-bit MLX checkpoint and set up fast or shared storage
-    run [model[:strategy]]        CLI: interactive terminal chat (/set strategy, /stats, /clear, /bye)
+    run [model[:strategy]]        CLI: interactive terminal chat (/set strategy, /set thinking, /stats, /clear, /bye)
     app [model[:strategy]]        Web app: starts the local server and opens http://127.0.0.1:11500/
                                   (routes qwen4-35b:turbo -> qwen4-fast, qwen38-27b -> dense automatically)
     serve [model[:strategy]]      OpenAI-compatible server on 127.0.0.1 (also serves the web UI at /)

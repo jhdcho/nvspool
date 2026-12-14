@@ -118,14 +118,25 @@ class TestQwen4FastPortable(unittest.TestCase):
             self.assertIn(tag, ACCELERATED_STRATEGIES)
             self.assertNotIn(tag, STRATEGIES)
 
-        # Default qwen4-35b profile MUST remain top4 @ 10 GB (cap=71)
-        p_def = resolve("qwen4-35b")
+        # Default qwen4-35b profile MUST remain top4 @ 10 GB (cap=71) on 24+ GB hosts,
+        # and auto-select the verified 6 GB tier (cap=35) on 16 GB hosts (#20).
+        p_def = resolve("qwen4-35b", host_gb=36)
         self.assertEqual(p_def.strategy, "top4")
         self.assertEqual(p_def.ram_gb, 10)
         self.assertEqual(p_def.cap, 71)
         self.assertFalse(p_def.thinking)
         self.assertEqual(p_def.strategies, std_q4_tags)
         self.assertEqual(p_def.accelerated_strategies, accel_q4_tags)
+        self.assertEqual(sorted(p_def.tiers), [6, 10, 15])
+
+        p_16 = resolve("qwen4-35b", host_gb=16)
+        self.assertEqual(p_16.strategy, "top4")
+        self.assertEqual(p_16.ram_gb, 6)
+        self.assertEqual(p_16.cap, 35)
+
+        p_16_override = resolve("qwen4-35b", ram_gb=10, host_gb=16)
+        self.assertEqual(p_16_override.ram_gb, 10)
+        self.assertEqual(p_16_override.cap, 71)
 
         for tag in std_q4_tags:
             p_tag = resolve(f"qwen4-35b:{tag}")

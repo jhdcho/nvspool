@@ -1,8 +1,8 @@
 """The chat engine and the terminal chat.
 
-    python -m nvspool run qwen36-35b[:strategy] [--cap N | --ram-gb G] [--path A|B|C] [--max-tokens N] [--temp T]
+    python -m nvspool run qwen36-35b[:strategy] [--cap N | --ram-gb G] [--path A|B|C] [--max-tokens N] [--temp T] [--thinking]
 
-In the chat: /set strategy top6, /stats, /clear, /bye.
+In the chat: /set strategy top6, /set context 8192, /set thinking on|off, /stats, /clear, /bye.
 
 `Engine` is shared with the server (src/nvspool/serve.py): it renders messages with the
 model's chat template (thinking off, as in every experiment), prefills through
@@ -497,14 +497,16 @@ def format_stats(s):
     return "\n".join(lines)
 
 
-HELP = "/set strategy <exact|top6|top4|fill71>   /set context <N>   /stats   /clear   /bye"
+HELP = "/set strategy <exact|top6|top4|fill71>   /set context <N>   /set thinking <on|off>   /stats   /clear   /bye"
 
 
-def repl(engine, max_tokens=None, temp=0.0, read=input, write=None):
+def repl(engine, max_tokens=None, temp=0.0, read=input, write=None, thinking=None):
     """The terminal chat loop. `read`/`write` are swappable for tests."""
     write = write or (lambda s: (sys.stdout.write(s), sys.stdout.flush()))
     messages = []
-    write(f"{engine.p.name}:{engine.strategy}, cap {engine.p.cap}. {HELP}\n")
+    thinking_enabled = bool(engine.p.thinking if thinking is None else thinking)
+    write(f"{engine.p.name}:{engine.strategy}, cap {engine.p.cap}, "
+          f"thinking {'on' if thinking_enabled else 'off'}. {HELP}\n")
     while True:
         try:
             line = read(">>> ")
@@ -538,6 +540,13 @@ def repl(engine, max_tokens=None, temp=0.0, read=input, write=None):
                     write(f"context {engine.p.context}\n")
                 except ValueError as e:
                     write(f"{e}\n")
+            elif len(parts) == 3 and parts[1] == "thinking":
+                val = parts[2].lower()
+                if val in ("on", "off"):
+                    thinking_enabled = val == "on"
+                    write(f"thinking {val}\n")
+                else:
+                    write("thinking must be 'on' or 'off'\n")
             else:
                 write(HELP + "\n")
             continue
@@ -545,8 +554,29 @@ def repl(engine, max_tokens=None, temp=0.0, read=input, write=None):
             write(HELP + "\n")
             continue
         messages.append({"role": "user", "content": line})
+        state = {"thought": False, "answer": False}
+
+        def _on_reasoning(chunk):
+            if not state["thought"]:
+                write("[thinking]\n")
+                state["thought"] = True
+            write(chunk)
+
+        def _on_text(chunk):
+            if state["thought"] and not state["answer"]:
+                write("\n[answer]\n")
+            state["answer"] = True
+            write(chunk)
+
         try:
-            r = engine.complete(messages, max_tokens=max_tokens, temperature=temp, on_text=write)
+            r = engine.complete(
+                messages,
+                max_tokens=max_tokens,
+                temperature=temp,
+                thinking=thinking_enabled,
+                on_reasoning=_on_reasoning if thinking_enabled else None,
+                on_text=_on_text if thinking_enabled else write,
+            )
         except KeyboardInterrupt:
             messages.pop()
             write("\n[stopped]\n")
@@ -593,6 +623,8 @@ def main(argv):
     ap.add_argument("--path", help="expert execution path (A, B, or C; default: C)")
     ap.add_argument("--max-tokens", type=int, help="max reply tokens per turn (default: remaining context)")
     ap.add_argument("--temp", type=float, default=0.0, help="sampling temperature (default: 0.0 greedy)")
+    ap.add_argument("--thinking", action=argparse.BooleanOptionalAction, default=None,
+                    help="enable or disable model thinking/reasoning output (default: off; toggle with /set thinking on|off)")
     from nvspool import storage
     storage.add_args(ap)
     a = ap.parse_args(argv)
@@ -605,4 +637,7 @@ def main(argv):
                            a.storage, a.src, a.store_dir, a.side)
     print(f"loading {store} ({storage.kind(store)} copy)...", flush=True)
     engine = open_engine(a.model, a.cap, a.path, ram_gb=a.ram_gb, store=store, context=a.context)
-    repl(engine, a.max_tokens, a.temp)
+    try:
+        repl(engine, a.max_tokens, a.temp, thinking=a.thinking)
+    finally:
+        engine.close()

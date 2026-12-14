@@ -60,7 +60,7 @@ def _identity_slug(repo_id):
          'mlx-community/GLM-4.7-Flash-4bit' -> 'glm-4.7-flash'
     """
     name = (repo_id or "").rsplit("/", 1)[-1].lower()
-    for suffix in ("-mlx-4bit", "-4bit"):
+    for suffix in ("-mlx-4bit", "-4bit-text", "-4bit"):
         if name.endswith(suffix):
             name = name[:-len(suffix)]
             break

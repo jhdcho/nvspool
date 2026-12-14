@@ -19,8 +19,9 @@ Silicon's unified memory and Metal kernels, using 4-bit MLX checkpoints from
 support tracks `mlx-lm` (currently pinned at MLX `0.32.2` / `mlx-lm 0.31.3` to match the benchmarks
 below; Qwen4 uses the preview `mlx-lm` workaround until `mlx-lm 0.33` ships on PyPI).
 
-Status: 0.2, in development. Apple silicon only. Tested on an M4 Max with 36 GB; 16 GB is the
-intended minimum and hasn't been tested yet.
+Status: 0.2, in development. Apple silicon only. Primarily benchmarked on an M4 Max with 36 GB;
+16 GB Apple Silicon has been community-verified (`Qwen4-35B-A3B` at `5.08 GB` peak footprint and
+`8.2–8.8 tok/s` on a 16 GB M1 Mac mini — see [#20](https://github.com/jhdcho/nvspool/issues/20)).
 
 ## Install & quick start
 
@@ -71,7 +72,7 @@ every advanced/legacy strategy tag (`:top4`, `:top6`, `:top2`, `:exact`, `:fill7
 
 | Profile | Checkpoint | Size | Everyday default | Optional high-speed mode |
 |---|---|---:|---|---|
-| `qwen4-35b` *(preview)*¹ | `mlx-community/Qwen4-35B-A3B-4bit-text` (+ `0.45 GiB` MTP via `--with-mtp`) | 31.3 GB | **`qwen4-35b`** (`< 10 GB` tier, `cap=71`) | **`qwen4-35b:turbo`** (`~21–24 GiB`, lossless 8/8 + Fixed `D=5` MTP, `106–121 tok/s`) |
+| `qwen4-35b` *(preview)*¹ | `mlx-community/Qwen4-35B-A3B-4bit-text` (+ `0.45 GiB` MTP via `--with-mtp`) | 31.3 GB | **`qwen4-35b`** (`6 / 10 / 15 GB` tiers; auto-picks `6 GB` / `cap=35` on 16 GB Macs, `10 GB` / `cap=71` on 24+ GB) | **`qwen4-35b:turbo`** (`~21–24 GiB`, lossless 8/8 + Fixed `D=5` MTP, `106–121 tok/s`) |
 | `qwen38-27b` *(dense)*² | `mlx-community/Qwen3.8-27B-4bit` *(bundles `0.22 GiB` MTP)* | 14.3 GB | **`qwen38-27b`** (`15.7–18.1 GiB` through `128k`, `54–75 tok/s` — [docs/DENSE.md](docs/DENSE.md)) | *(single optimal lossless mode)* |
 | `qwen36-35b` | `mlx-community/Qwen3.6-35B-A3B-4bit` | 20.4 GB | **`qwen36-35b`** (`10 GB` tier, `cap=71`) | `--ram-gb 15` (`cap=136`) |
 | `gemma4-26b` | `mlx-community/gemma-4-26b-a4b-it-4bit` | 15.3 GB | **`gemma4-26b`** (`6 / 8 / 10 GB` tiers) | — |
@@ -234,7 +235,11 @@ uv pip install --python ~/.nvspool-qwen4/bin/python --no-deps nvspool
 # 2a. Pull & run Qwen4-35B-A3B (+ optional 0.45 GiB Q4 MTP sidecar for :turbo)
 ~/.nvspool-qwen4/bin/nvspool pull qwen4-35b --with-mtp
 ~/.nvspool-qwen4/bin/nvspool app qwen4-35b:turbo   # ~21–24 GiB RAM up to 128k, 72–121 tok/s MTP
-~/.nvspool-qwen4/bin/nvspool app qwen4-35b         # < 10 GB default (top4, cap=71, ~7.7 GiB RAM)
+~/.nvspool-qwen4/bin/nvspool app qwen4-35b         # < 10 GB default (auto-picks 6 GB / cap=35 on 16 GB Macs, 10 GB / cap=71 on 24+ GB)
+
+# 16 GB Macs (zero extra SSD copy with --storage shared, ~5.1 GB peak RAM):
+~/.nvspool-qwen4/bin/nvspool pull qwen4-35b --storage shared
+~/.nvspool-qwen4/bin/nvspool run qwen4-35b --storage shared --context 8192 --thinking
 
 # 2b. Pull & run Qwen3.8-27B (lossless 4-bit dense, built-in MTP, ~15.7–18.1 GiB up to 128k)
 ~/.nvspool-qwen4/bin/nvspool pull qwen38-27b
@@ -262,12 +267,13 @@ strategies, and ready copies on disk.
 ```bash
 nvspool run qwen36-35b                       # default: top4, 10 GB tier
 nvspool run qwen36-35b:exact --ram-gb 15     # zero skipped picks, larger 15 GB pool
+nvspool run qwen4-35b --ram-gb 6 --thinking  # 6 GB tier (cap=35, auto-picked on 16 GB Macs) with thinking on
 nvspool run gemma4-26b --ram-gb 6            # 6 GB tier (good fit for 16 GB Macs)
 nvspool run glm47-flash:top2 --storage shared
 ```
 
-In-chat commands: `/set strategy <name>`, `/set context <N>`, `/stats`, `/clear`, `/bye`.
-`--max-tokens` and `--temp` (default 0) are also available.
+In-chat commands: `/set strategy <name>`, `/set context <N>`, `/set thinking <on|off>`, `/stats`, `/clear`, `/bye`.
+`--thinking` / `--no-thinking`, `--max-tokens`, and `--temp` (default 0) are also available.
 
 ### Browser app (`nvspool app`)
 
