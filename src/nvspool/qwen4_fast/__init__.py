@@ -11,8 +11,10 @@ from nvspool.qwen4_fast.blocked_qsdpa import (
     blocked_scaled_dot_product_attention,
     install as install_blocked_qsdpa,
     install_qsa_monitor,
+    install_tiled_qsa_indexer,
     uninstall as uninstall_blocked_qsdpa,
     uninstall_qsa_monitor,
+    uninstall_tiled_qsa_indexer,
 )
 from nvspool.qwen4_fast.embed_store import (
     Qwen4DiskEmbedTokens,
@@ -87,6 +89,7 @@ __all__ = [
     "install_blocked_qsdpa",
     "install_qsa_monitor",
     "install_resident_bypass",
+    "install_tiled_qsa_indexer",
     "lock_qwen4_mtp_convention",
     "pack_embed_sidecar",
     "qwen4_mtp_decode_loop",
@@ -98,4 +101,5 @@ __all__ = [
     "uninstall_blocked_qsdpa",
     "uninstall_qsa_monitor",
     "uninstall_resident_bypass",
+    "uninstall_tiled_qsa_indexer",
 ]

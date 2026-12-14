@@ -47,6 +47,9 @@ _TURBO_SPEC: dict[str, Any] = {
         "enable_disk_embed": True,
         "enable_blocked_qsdpa": True,
         "blocked_qsdpa_mb": 256.0,
+        "enable_tiled_qsa_indexer": True,
+        "qsa_indexer_q_tile": 128,
+        "prefill_chunk": 1024,
         "enable_mtp": True,
         "mtp_draft_depth": 5,
         "mtp_max_draft_depth": 5,
@@ -76,6 +79,9 @@ PRESETS: dict[str, dict[str, Any]] = {
             "enable_disk_embed": True,
             "enable_blocked_qsdpa": True,
             "blocked_qsdpa_mb": 256.0,
+            "enable_tiled_qsa_indexer": True,
+            "qsa_indexer_q_tile": 128,
+            "prefill_chunk": 512,
             "enable_mtp": False,
             "enable_svip": False,
             "enable_fr_spec": False,
@@ -95,6 +101,9 @@ PRESETS: dict[str, dict[str, Any]] = {
             "enable_disk_embed": True,
             "enable_blocked_qsdpa": True,
             "blocked_qsdpa_mb": 256.0,
+            "enable_tiled_qsa_indexer": True,
+            "qsa_indexer_q_tile": 128,
+            "prefill_chunk": 1024,
             "enable_mtp": False,
             "enable_svip": False,
             "enable_fr_spec": False,
@@ -170,6 +179,9 @@ class Qwen4FastRuntime(Runtime):
         enable_blocked_qsdpa: bool = False,
         blocked_qsdpa_mb: float = 256.0,
         blocked_qsdpa_max_in_flight: int = 2,
+        enable_tiled_qsa_indexer: bool = False,
+        qsa_indexer_q_tile: int = 128,
+        prefill_chunk: int = 512,
         prefix_cache_dir: str | Path | None = None,
         prefix_max_cache_gb: float = 16.0,
         kv_bits: int | None = None,
@@ -224,6 +236,9 @@ class Qwen4FastRuntime(Runtime):
         self.enable_blocked_qsdpa = bool(enable_blocked_qsdpa)
         self.blocked_qsdpa_mb = float(blocked_qsdpa_mb)
         self.blocked_qsdpa_max_in_flight = int(blocked_qsdpa_max_in_flight)
+        self.enable_tiled_qsa_indexer = bool(enable_tiled_qsa_indexer)
+        self.qsa_indexer_q_tile = max(16, int(qsa_indexer_q_tile))
+        self.prefill_chunk = max(1, int(prefill_chunk))
 
         self.enable_mtp = bool(enable_mtp)
         self.mtp_weights_path = (
@@ -252,6 +267,7 @@ class Qwen4FastRuntime(Runtime):
         self.gdn_fusion_info: dict[str, Any] = {}
         self.resident_bypass_info: dict[str, Any] = {}
         self.qsa_monitor: dict[str, Any] = {}
+        self.tiled_qsa_indexer_info: dict[str, Any] = {}
         self._blocked_qsdpa_installed = False
         self._closed = False
 
@@ -303,6 +319,15 @@ class Qwen4FastRuntime(Runtime):
             from nvspool.qwen4_fast.blocked_qsdpa import install_qsa_monitor
 
             self.qsa_monitor = install_qsa_monitor(self.model)
+
+        if self.enable_tiled_qsa_indexer:
+            from nvspool.qwen4_fast.blocked_qsdpa import install_tiled_qsa_indexer
+
+            self.tiled_qsa_indexer_info = install_tiled_qsa_indexer(
+                self.model,
+                q_tile=self.qsa_indexer_q_tile,
+                max_in_flight=self.blocked_qsdpa_max_in_flight,
+            )
 
         if prefix_cache_dir is not None:
             from nvspool.qwen4_fast.prefix_cache import Qwen4PrefixStateCache
@@ -539,7 +564,7 @@ class Qwen4FastRuntime(Runtime):
         token_ids: list[int],
         cache: list[Any] | None = None,
         *,
-        chunk: int = 512,
+        chunk: int | None = None,
         pos0: int = 0,
         use_layermajor: bool = True,
         _in_request: bool = False,
@@ -550,6 +575,7 @@ class Qwen4FastRuntime(Runtime):
         if cache is None:
             cache = self.make_cache()
 
+        eff_chunk = max(1, int(chunk if chunk is not None else getattr(self, "prefill_chunk", 512)))
         total_len = int(pos0) + len(token_ids)
         if not _in_request or total_len > int(getattr(self, "prompt_len", 0)):
             self.begin_request(total_len)
@@ -572,7 +598,7 @@ class Qwen4FastRuntime(Runtime):
                 self.model,
                 cache,
                 token_ids[:-1],
-                int(chunk),
+                eff_chunk,
                 pos0=int(pos0),
             )
             last_pos = int(pos0) + len(token_ids) - 1
@@ -582,21 +608,62 @@ class Qwen4FastRuntime(Runtime):
             mx.eval(logits)
             prefill_mode = "layermajor"
         else:
+            from nvspool.qwen4_fast.mtp_decode import forward_with_residual
+
+            inner_model = getattr(self.model, "model", None)
+            can_skip_logits = inner_model is not None and hasattr(
+                inner_model, "hyper_connection_mixer"
+            )
             logits = None
             pos = 0
             n = len(token_ids)
             while pos < n:
-                sl = token_ids[pos : pos + int(chunk)]
+                sl = token_ids[pos : pos + eff_chunk]
                 abs_pos = int(pos0) + pos
+                is_last_chunk = (pos + len(sl)) >= n
+                ids_mx = mx.array([sl], dtype=mx.int32)
                 if len(sl) > 1:
                     self.begin_chunk(abs_pos, len(sl))
-                    logits = self.model(mx.array([sl], dtype=mx.int32), cache=cache)
-                    mx.eval(logits)
+                    if can_skip_logits:
+                        logits_chunk, r_chunk = forward_with_residual(
+                            self.model,
+                            ids_mx,
+                            cache,
+                            return_argmax_only=False,
+                            compute_logits=is_last_chunk,
+                            logits_last_only=True,
+                        )
+                        cache_states = [c.state for c in cache if hasattr(c, "state")]
+                        if logits_chunk is not None:
+                            logits = logits_chunk
+                            mx.eval(logits, r_chunk, cache_states)
+                        else:
+                            mx.eval(r_chunk, cache_states)
+                    else:
+                        logits = self.model(ids_mx, cache=cache)
+                        mx.eval(logits)
                 else:
                     self.begin_token(abs_pos)
-                    logits = self.model(mx.array([sl], dtype=mx.int32), cache=cache)
-                    self.end_token()
-                    mx.eval(logits)
+                    if can_skip_logits:
+                        logits_chunk, r_chunk = forward_with_residual(
+                            self.model,
+                            ids_mx,
+                            cache,
+                            return_argmax_only=False,
+                            compute_logits=is_last_chunk,
+                            logits_last_only=True,
+                        )
+                        self.end_token()
+                        cache_states = [c.state for c in cache if hasattr(c, "state")]
+                        if logits_chunk is not None:
+                            logits = logits_chunk
+                            mx.eval(logits, r_chunk, cache_states)
+                        else:
+                            mx.eval(r_chunk, cache_states)
+                    else:
+                        logits = self.model(ids_mx, cache=cache)
+                        self.end_token()
+                        mx.eval(logits)
                 pos += len(sl)
             assert logits is not None
             prefill_mode = "chunked"
@@ -618,7 +685,7 @@ class Qwen4FastRuntime(Runtime):
         cache: list[Any] | None = None,
         mtp_cache: Any | None = None,
         *,
-        chunk: int = 512,
+        chunk: int | None = None,
         pos0: int = 0,
         prev_r_tail: mx.array | None = None,
         _in_request: bool = False,
@@ -633,6 +700,7 @@ class Qwen4FastRuntime(Runtime):
         if mtp_cache is None:
             mtp_cache = self.make_mtp_cache()
 
+        eff_chunk = max(1, int(chunk if chunk is not None else getattr(self, "prefill_chunk", 512)))
         total_len = int(pos0) + len(token_ids)
         if not _in_request or total_len > int(getattr(self, "prompt_len", 0)):
             self.begin_request(total_len)
@@ -647,20 +715,39 @@ class Qwen4FastRuntime(Runtime):
         pos = 0
         n = len(token_ids)
         while pos < n:
-            sl = token_ids[pos : pos + int(chunk)]
+            sl = token_ids[pos : pos + eff_chunk]
             abs_pos = int(pos0) + pos
+            is_last_chunk = (pos + len(sl)) >= n
             ids_mx = mx.array([sl], dtype=mx.int32)
             if len(sl) > 1:
                 self.begin_chunk(abs_pos, len(sl))
-                logits, r_chunk = forward_with_residual(
-                    self.model, ids_mx, cache, return_argmax_only=False
+                logits_chunk, r_chunk = forward_with_residual(
+                    self.model,
+                    ids_mx,
+                    cache,
+                    return_argmax_only=False,
+                    compute_logits=is_last_chunk,
+                    logits_last_only=True,
                 )
             else:
                 self.begin_token(abs_pos)
-                logits, r_chunk = forward_with_residual(
-                    self.model, ids_mx, cache, return_argmax_only=False
+                logits_chunk, r_chunk = forward_with_residual(
+                    self.model,
+                    ids_mx,
+                    cache,
+                    return_argmax_only=False,
+                    compute_logits=is_last_chunk,
+                    logits_last_only=True,
                 )
                 self.end_token()
+
+            if logits_chunk is not None:
+                logits = logits_chunk
+
+            cache_states = [c.state for c in cache if hasattr(c, "state")]
+            eval_targets: list[Any] = [r_chunk, cache_states]
+            if logits_chunk is not None:
+                eval_targets.append(logits_chunk)
 
             if prev_r_tail is not None:
                 aligned_ids = ids_mx
@@ -671,16 +758,15 @@ class Qwen4FastRuntime(Runtime):
                 )
                 aligned_emb = embed_mod(aligned_ids)
                 r_mtp_out, _ = self.mtp.step(aligned_emb, aligned_r, mtp_cache, ids=aligned_ids)
-                mx.eval(logits, r_chunk, r_mtp_out)
+                eval_targets.append(r_mtp_out)
             elif len(sl) > 1:
                 aligned_ids = ids_mx[:, 1:]
                 aligned_r = r_chunk[:, :-1, :]
                 aligned_emb = embed_mod(aligned_ids)
                 r_mtp_out, _ = self.mtp.step(aligned_emb, aligned_r, mtp_cache, ids=aligned_ids)
-                mx.eval(logits, r_chunk, r_mtp_out)
-            else:
-                mx.eval(logits, r_chunk)
+                eval_targets.append(r_mtp_out)
 
+            mx.eval(*eval_targets)
             prev_r_tail = r_chunk[:, -1:, :]
             pos += len(sl)
 
@@ -700,7 +786,7 @@ class Qwen4FastRuntime(Runtime):
         max_new: int,
         *,
         ignore_eos: bool = False,
-        chunk: int = 512,
+        chunk: int | None = None,
         on_post_prefill: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Autoregressive batched (``B >= 2``) decode bypassing MTP cleanly."""
@@ -708,26 +794,69 @@ class Qwen4FastRuntime(Runtime):
         seq_len = len(batch_token_ids[0])
         if any(len(seq) != seq_len for seq in batch_token_ids):
             raise ValueError("Batched generate() requires equal-length token sequences")
+        eff_chunk = max(1, int(chunk if chunk is not None else getattr(self, "prefill_chunk", 512)))
         self.begin_request(seq_len)
         eos = set() if ignore_eos else self._eos_ids()
         cache = self.make_cache()
+
+        from nvspool.qwen4_fast.mtp_decode import forward_with_residual
+
+        inner_model = getattr(self.model, "model", None)
+        can_skip_logits = inner_model is not None and hasattr(
+            inner_model, "hyper_connection_mixer"
+        )
 
         t_pre0 = time.perf_counter()
         logits: mx.array | None = None
         pos = 0
         while pos < seq_len:
-            end = min(seq_len, pos + int(chunk))
+            end = min(seq_len, pos + eff_chunk)
             sl_batch = [seq[pos:end] for seq in batch_token_ids]
             c_len = end - pos
+            is_last_chunk = end >= seq_len
+            ids_mx = mx.array(sl_batch, dtype=mx.int32)
             if c_len > 1:
                 self.begin_chunk(pos, c_len)
-                logits = self.model(mx.array(sl_batch, dtype=mx.int32), cache=cache)
-                mx.eval(logits)
+                if can_skip_logits:
+                    logits_chunk, r_chunk = forward_with_residual(
+                        self.model,
+                        ids_mx,
+                        cache,
+                        return_argmax_only=False,
+                        compute_logits=is_last_chunk,
+                        logits_last_only=True,
+                    )
+                    cache_states = [c.state for c in cache if hasattr(c, "state")]
+                    if logits_chunk is not None:
+                        logits = logits_chunk
+                        mx.eval(logits, r_chunk, cache_states)
+                    else:
+                        mx.eval(r_chunk, cache_states)
+                else:
+                    logits = self.model(ids_mx, cache=cache)
+                    mx.eval(logits)
             else:
                 self.begin_token(pos, batch_size=batch_size)
-                logits = self.model(mx.array(sl_batch, dtype=mx.int32), cache=cache)
-                self.end_token()
-                mx.eval(logits)
+                if can_skip_logits:
+                    logits_chunk, r_chunk = forward_with_residual(
+                        self.model,
+                        ids_mx,
+                        cache,
+                        return_argmax_only=False,
+                        compute_logits=is_last_chunk,
+                        logits_last_only=True,
+                    )
+                    self.end_token()
+                    cache_states = [c.state for c in cache if hasattr(c, "state")]
+                    if logits_chunk is not None:
+                        logits = logits_chunk
+                        mx.eval(logits, r_chunk, cache_states)
+                    else:
+                        mx.eval(r_chunk, cache_states)
+                else:
+                    logits = self.model(ids_mx, cache=cache)
+                    self.end_token()
+                    mx.eval(logits)
             pos = end
         assert logits is not None
         pre_s = time.perf_counter() - t_pre0
@@ -816,7 +945,7 @@ class Qwen4FastRuntime(Runtime):
         max_new: int,
         *,
         ignore_eos: bool = False,
-        chunk: int = 512,
+        chunk: int | None = None,
         initial_cache: list[Any] | None = None,
         initial_logits: mx.array | None = None,
         on_post_prefill: Callable[[dict[str, Any]], None] | None = None,
@@ -1047,6 +1176,9 @@ class Qwen4FastRuntime(Runtime):
     def qsa_monitor_stats(self) -> dict[str, Any]:
         return dict(self.qsa_monitor) if self.qsa_monitor else {}
 
+    def tiled_qsa_indexer_stats(self) -> dict[str, Any]:
+        return dict(self.tiled_qsa_indexer_info) if getattr(self, "tiled_qsa_indexer_info", None) else {}
+
     def get_io_stats(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
         if self.embed_store is not None and hasattr(self.embed_store, "get_stats"):
@@ -1086,6 +1218,13 @@ class Qwen4FastRuntime(Runtime):
                 from nvspool.qwen4_fast.resident_bypass import uninstall_resident_bypass
 
                 uninstall_resident_bypass(self)
+            except Exception:
+                pass
+        if getattr(self, "enable_tiled_qsa_indexer", False):
+            try:
+                from nvspool.qwen4_fast.blocked_qsdpa import uninstall_tiled_qsa_indexer
+
+                uninstall_tiled_qsa_indexer(self.model)
             except Exception:
                 pass
         if getattr(self, "_blocked_qsdpa_installed", False):

@@ -452,10 +452,9 @@ class DenseRuntime:
                 compute_logits=is_last_chunk,
                 logits_last_only=True,
             )
+            eval_targets: list[Any] = [h_pre, h_post]
             if logits is not None:
-                mx.eval(logits, h_pre, h_post)
-            else:
-                mx.eval(h_pre, h_post)
+                eval_targets.append(logits)
 
             if mtp_cache is not None and self.mtp is not None:
                 h_sel = h_post if self.mtp.use_post_norm else h_pre
@@ -463,7 +462,7 @@ class DenseRuntime:
                     if end > 1:
                         emb_slice = lm.embed_tokens(mx.array([chunk_ids[1:]], dtype=mx.int32))
                         _, m_out = self.mtp.step(emb_slice, h_sel[:, :-1, :], mtp_cache)
-                        mx.eval(m_out)
+                        eval_targets.append(m_out)
                 else:
                     assert prev_tail_h is not None
                     h_for_mtp = (
@@ -473,8 +472,13 @@ class DenseRuntime:
                     )
                     emb_slice = lm.embed_tokens(chunk_arr)
                     _, m_out = self.mtp.step(emb_slice, h_for_mtp, mtp_cache)
-                    mx.eval(m_out)
+                    eval_targets.append(m_out)
                 prev_tail_h = h_sel[:, -1:, :]
+
+            cache_states = [c.state for c in cache if hasattr(c, "state")]
+            if cache_states:
+                eval_targets.append(cache_states)
+            mx.eval(*eval_targets)
 
             if is_last_chunk:
                 last_logits = logits

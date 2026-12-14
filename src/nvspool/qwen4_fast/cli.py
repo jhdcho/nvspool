@@ -688,6 +688,7 @@ class Qwen4WebEngine:
                     restore_s = 0.0
                     suffix_ids = list(prompt_ids)
 
+            eff_chunk = int(getattr(rt, "prefill_chunk", 512))
             if use_mtp:
                 logits, cache, mtp_cache, last_residual, p_stats = rt._prefill_with_mtp(
                     suffix_ids,
@@ -695,7 +696,7 @@ class Qwen4WebEngine:
                     mtp_cache=mtp_cache,
                     pos0=reused_tokens,
                     prev_r_tail=prev_r_tail,
-                    chunk=512,
+                    chunk=eff_chunk,
                     _in_request=True,
                 )
             else:
@@ -703,7 +704,7 @@ class Qwen4WebEngine:
                     suffix_ids,
                     cache=cache,
                     pos0=reused_tokens,
-                    chunk=512,
+                    chunk=eff_chunk,
                     _in_request=True,
                 )
             prefill_s = float(p_stats["prefill_seconds"])

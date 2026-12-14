@@ -1042,6 +1042,213 @@ class TestQwen4ExpSyntheticParity(unittest.TestCase):
 
         replay.uninstall()
 
+    def test_tiled_qsa_indexer_and_skip_intermediate_logits(self) -> None:
+        """Verify bit-exact tiled QSAIndexer parity/lifecycle and last-chunk-only lm_head."""
+        from mlx_lm.models.cache import KVCache
+
+        from nvspool.qwen4_fast.blocked_qsdpa import (
+            install_tiled_qsa_indexer,
+            uninstall_tiled_qsa_indexer,
+        )
+        from nvspool.qwen4_fast.mtp_decode import forward_with_residual
+
+        model, _cfg = _build_synthetic_qwen4(seed=77)
+        model.eval()
+        mx.eval(model.parameters())
+
+        # Locate the full-attention QSA layer on the synthetic Qwen4 model
+        attn = next(
+            layer.self_attn
+            for layer in model.model.layers
+            if getattr(layer, "layer_type", None) == "full_attention"
+        )
+        orig_cls = type(attn.indexer)
+        attn.indexer.token_budget = 64
+        attn.indexer.block_topk = 64 // attn.indexer.compress_ratio
+
+        seq_len, t_prev = 96, 256
+        h_dim = int(model.args.text.hidden_size)
+        idx_hdim = int(attn.indexer.head_dim)
+        x = mx.random.normal((1, seq_len, h_dim), dtype=mx.bfloat16) * 0.1
+        c_ref = KVCache()
+        c_ref.keys = mx.random.normal((1, 1, t_prev, idx_hdim), dtype=mx.bfloat16) * 0.1
+        c_ref.values = mx.random.normal((1, 1, t_prev, idx_hdim), dtype=mx.bfloat16) * 0.1
+        c_ref.offset = t_prev
+        c_got = KVCache()
+        c_got.keys = mx.array(c_ref.keys)
+        c_got.values = mx.array(c_ref.values)
+        c_got.offset = t_prev
+        mx.eval(x, c_ref.keys, c_ref.values, c_got.keys, c_got.values)
+
+        tok_ref, val_ref = attn.indexer(x, c_ref)
+        mx.eval(tok_ref, val_ref)
+
+        info = install_tiled_qsa_indexer(model, q_tile=32, max_in_flight=2, min_blocks=16)
+        self.assertEqual(info["layers"], 1)
+        tok_got, val_got = attn.indexer(x, c_got)
+        mx.eval(tok_got, val_got)
+        self.assertEqual(info["tiled_calls"], 1)
+        self.assertEqual(info["tiles"], 3)
+        self.assertTrue(
+            bool(mx.array_equal(mx.sort(tok_ref, axis=-1), mx.sort(tok_got, axis=-1)).item())
+        )
+        self.assertTrue(
+            bool(
+                mx.array_equal(
+                    mx.sort(val_ref.astype(mx.int32), axis=-1),
+                    mx.sort(val_got.astype(mx.int32), axis=-1),
+                ).item()
+            )
+        )
+
+        # Decode S=1 takes passthrough without tiling
+        x_dec = mx.random.normal((1, 1, h_dim), dtype=mx.bfloat16)
+        _ = attn.indexer(x_dec, c_got)
+        self.assertEqual(info["passthrough_calls"], 1)
+        self.assertEqual(info["tiled_calls"], 1)
+
+        uninstall_tiled_qsa_indexer(model)
+        self.assertIs(type(attn.indexer), orig_cls)
+
+        # Verify forward_with_residual(compute_logits=False) & logits_last_only=True
+        lm_head_calls: list[tuple[int, ...]] = []
+        orig_lm_head = model.lm_head
+
+        def _counting_lm_head(h_in: mx.array) -> mx.array:
+            lm_head_calls.append(tuple(h_in.shape))
+            return orig_lm_head(h_in)
+
+        model.lm_head = _counting_lm_head  # type: ignore[assignment]
+        ids = mx.array([[1, 2, 3, 4, 5, 6]], dtype=mx.int32)
+
+        c1 = model.make_cache()
+        logits_full, r_full = forward_with_residual(model, ids, c1)
+        mx.eval(logits_full, r_full)
+        self.assertEqual(lm_head_calls, [(1, 6, h_dim)])
+
+        lm_head_calls.clear()
+        c2 = model.make_cache()
+        logits_none, r_skip = forward_with_residual(model, ids, c2, compute_logits=False)
+        mx.eval(r_skip)
+        self.assertIsNone(logits_none)
+        self.assertEqual(lm_head_calls, [])
+        self.assertLess(float(mx.max(mx.abs(r_full - r_skip)).item()), 1e-5)
+
+        c3 = model.make_cache()
+        logits_last, r_last = forward_with_residual(
+            model, ids, c3, compute_logits=True, logits_last_only=True
+        )
+        mx.eval(logits_last, r_last)
+        self.assertEqual(lm_head_calls, [(1, 1, h_dim)])
+        self.assertEqual(logits_last.shape[:2], (1, 1))
+        self.assertLess(
+            float(mx.max(mx.abs(logits_full[:, -1:, :] - logits_last)).item()), 1e-5
+        )
+
+
+class TestPrefillSpeedups(unittest.TestCase):
+    """Tests for Track A prefill speedups runnable on all mlx-lm versions."""
+
+    def test_resident_bypass_sorted_gather_parity(self) -> None:
+        """Sorted gather_qmm matches unsorted PooledSwitchGLU._gather across shapes & fused mode."""
+        import types
+
+        from nvspool.pooled import PooledSwitchGLU
+        from nvspool.qwen4_fast.resident_bypass import _gather_resident
+
+        mx.random.seed(123)
+        n_exp, dim, hid, top_k = 16, 128, 64, 8
+        bits, gs = 4, 64
+
+        def _q(shape: tuple[int, ...]) -> tuple[mx.array, mx.array, mx.array]:
+            w = mx.random.normal(shape, dtype=mx.bfloat16) * 0.05
+            qw, sc, bi = mx.quantize(w, group_size=gs, bits=bits, mode="affine")
+            return qw, sc, bi
+
+        up_w, up_s, up_b = _q((n_exp, hid, dim))
+        ga_w, ga_s, ga_b = _q((n_exp, hid, dim))
+        dn_w, dn_s, dn_b = _q((n_exp, dim, hid))
+        stacked = {
+            "up_proj.weight": up_w,
+            "up_proj.scales": up_s,
+            "up_proj.biases": up_b,
+            "gate_proj.weight": ga_w,
+            "gate_proj.scales": ga_s,
+            "gate_proj.biases": ga_b,
+            "down_proj.weight": dn_w,
+            "down_proj.scales": dn_s,
+            "down_proj.biases": dn_b,
+        }
+        pooled = types.SimpleNamespace(
+            group_size=gs,
+            bits=bits,
+            mode="affine",
+            fused=False,
+            activation=lambda u, g: nn.silu(g) * u,
+        )
+        pooled._gather = types.MethodType(PooledSwitchGLU._gather, pooled)
+        stats: dict[str, int] = {"sorted_calls": 0}
+
+        for seq_len in (1, 6):
+            x = mx.random.normal((1, seq_len, dim), dtype=mx.bfloat16)
+            idx = mx.random.randint(0, n_exp, (1, seq_len, top_k)).astype(mx.uint32)
+            y_ref = pooled._gather(x, stacked, idx)
+            y_got = _gather_resident(pooled, x, stacked, idx, stats)
+            mx.eval(y_ref, y_got)
+            self.assertEqual(y_got.shape, y_ref.shape)
+            self.assertEqual(float(mx.max(mx.abs(y_ref - y_got)).item()), 0.0)
+        self.assertEqual(stats["sorted_calls"], 0)
+
+        for x_shape, idx_shape in (
+            ((1, 16, dim), (1, 16, top_k)),
+            ((2, 16, dim), (2, 16, top_k)),
+            ((16, dim), (16, top_k)),
+        ):
+            x = mx.random.normal(x_shape, dtype=mx.bfloat16)
+            idx = mx.random.randint(0, n_exp, idx_shape).astype(mx.uint32)
+            y_ref = pooled._gather(x, stacked, idx)
+            y_got = _gather_resident(pooled, x, stacked, idx, stats)
+            mx.eval(y_ref, y_got)
+            self.assertEqual(y_got.shape, y_ref.shape)
+            max_diff = float(
+                mx.max(mx.abs(y_ref.astype(mx.float32) - y_got.astype(mx.float32))).item()
+            )
+            self.assertLess(max_diff, 2e-2)
+        self.assertEqual(stats["sorted_calls"], 3)
+
+        gu_w, gu_s, gu_b = _q((n_exp, hid * 2, dim))
+        stacked_fused = {
+            "gate_up_proj.weight": gu_w,
+            "gate_up_proj.scales": gu_s,
+            "gate_up_proj.biases": gu_b,
+            "down_proj.weight": dn_w,
+            "down_proj.scales": dn_s,
+            "down_proj.biases": dn_b,
+        }
+        pooled.fused = True
+        x = mx.random.normal((1, 16, dim), dtype=mx.bfloat16)
+        idx = mx.random.randint(0, n_exp, (1, 16, top_k)).astype(mx.uint32)
+        y_ref = pooled._gather(x, stacked_fused, idx)
+        y_got = _gather_resident(pooled, x, stacked_fused, idx, stats)
+        mx.eval(y_ref, y_got)
+        self.assertEqual(y_got.shape, y_ref.shape)
+        max_diff = float(
+            mx.max(mx.abs(y_ref.astype(mx.float32) - y_got.astype(mx.float32))).item()
+        )
+        self.assertLess(max_diff, 2e-2)
+        self.assertEqual(stats["sorted_calls"], 4)
+
+    def test_presets_prefill_chunk_and_tiled_indexer(self) -> None:
+        """Verify turbo/exactfast use prefill_chunk=1024 and enable tiled QSAIndexer."""
+        from nvspool.qwen4_fast.runtime import PRESETS
+
+        self.assertEqual(PRESETS["turbo"]["runtime_kwargs"]["prefill_chunk"], 1024)
+        self.assertTrue(PRESETS["turbo"]["runtime_kwargs"]["enable_tiled_qsa_indexer"])
+        self.assertEqual(PRESETS["exactfast"]["runtime_kwargs"]["prefill_chunk"], 1024)
+        self.assertTrue(PRESETS["exactfast"]["runtime_kwargs"]["enable_tiled_qsa_indexer"])
+        self.assertEqual(PRESETS["top4fast"]["runtime_kwargs"]["prefill_chunk"], 512)
+        self.assertTrue(PRESETS["top4fast"]["runtime_kwargs"]["enable_tiled_qsa_indexer"])
+
 
 if __name__ == "__main__":
     unittest.main()

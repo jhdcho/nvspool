@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections import deque
 from contextlib import contextmanager
+import math
 from typing import Any, Iterator, Optional
 
 import mlx.core as mx
@@ -21,11 +22,15 @@ _QWEN4_LAYERS: Any = None
 _STOCK_SDPA: Any = None
 _QUANTIZED_SDPA: Any = None
 _MONITOR_CLASS_CACHE: dict[type, type] = {}
+_TILED_INDEXER_CLASS_CACHE: dict[type, type] = {}
 
 BYTES_PER_SCORE: int = 12  # score + mask + fp32 softmax peak estimate
 MIN_QUERY_ROWS: int = 16
 DEFAULT_BUDGET_MB: float = 256.0
 DEFAULT_MAX_IN_FLIGHT: int = 2
+DEFAULT_QSA_INDEXER_Q_TILE: int = 128
+DEFAULT_QSA_INDEXER_KEY_STEP: int = 4096
+DEFAULT_QSA_INDEXER_MIN_BLOCKS: int = 2048
 
 STATE: dict[str, Any] = {
     "budget_bytes": None,
@@ -337,5 +342,271 @@ def uninstall_qsa_monitor(model: Any) -> None:
             attn.__class__ = existing.orig_cls
             try:
                 delattr(attn, "_qsa_monitor_state")
+            except AttributeError:
+                pass
+
+
+class _TiledQSAIndexerState:
+    """Plain non-Module container for tiled ``QSAIndexer`` configuration & counters."""
+
+    __slots__ = (
+        "counters",
+        "orig_cls",
+        "layer_idx",
+        "q_tile",
+        "max_in_flight",
+        "key_step",
+        "min_blocks",
+    )
+
+    def __init__(
+        self,
+        counters: dict[str, Any],
+        orig_cls: type,
+        layer_idx: int,
+        *,
+        q_tile: int,
+        max_in_flight: int,
+        key_step: int,
+        min_blocks: int,
+    ) -> None:
+        self.counters = counters
+        self.orig_cls = orig_cls
+        self.layer_idx = layer_idx
+        self.q_tile = int(q_tile)
+        self.max_in_flight = int(max_in_flight)
+        self.key_step = int(key_step)
+        self.min_blocks = int(min_blocks)
+
+
+def _get_tiled_qsa_indexer_class(orig_cls: type) -> type:
+    tiled_cls = _TILED_INDEXER_CLASS_CACHE.get(orig_cls)
+    if tiled_cls is not None:
+        return tiled_cls
+
+    class _TiledQSAIndexer(orig_cls):
+        """Query-row tiled ``QSAIndexer`` bounding long-context prefill score spikes.
+
+        For long contexts (``n_blocks > min_blocks``) and prefill chunks (``S > q_tile``),
+        evaluates ``block_keys``/``q`` once and streams query tiles of ``q_tile`` rows
+        through a 2-in-flight ``mx.async_eval`` ring. Preserves bit-exact block selection
+        while preventing multi-GiB lazy graph accumulation across full-attention layers.
+        """
+
+        def __call__(
+            self,
+            x: mx.array,
+            cache: Any | None = None,
+        ) -> tuple[mx.array, mx.array] | None:
+            st: Optional[_TiledQSAIndexerState] = getattr(self, "_qsa_tiled_indexer_state", None)
+            if st is None or self.training:
+                return orig_cls.__call__(self, x, cache)
+
+            B, S, _ = x.shape
+            r = self.compress_ratio
+            q_tile = st.q_tile
+
+            if cache is None:
+                est_kv = S
+            else:
+                off_raw = getattr(cache, "offset", 0)
+                if isinstance(off_raw, int):
+                    est_kv = off_raw + S
+                else:
+                    c_keys = getattr(cache, "keys", None)
+                    est_kv = (int(c_keys.shape[2]) if c_keys is not None else 0) + S
+
+            if (
+                S <= q_tile
+                or est_kv <= self.token_budget
+                or (est_kv // r) <= st.min_blocks
+            ):
+                st.counters["passthrough_calls"] += 1
+                return orig_cls.__call__(self, x, cache)
+
+            qk = self.index_qk_proj(x)
+            split = self.n_heads * self.head_dim
+            q = qk[..., :split].reshape(B, S, self.n_heads, self.head_dim)
+            raw_k = qk[..., split:].reshape(B, S, self.head_dim)
+
+            offset = cache.offset if cache is not None else 0
+            pad = getattr(cache, "left_padding", None)
+            if cache is not None:
+                raw_k = self._update_cache(raw_k, cache, pad)
+            kv_len = raw_k.shape[1]
+
+            if kv_len <= self.token_budget:
+                st.counters["passthrough_calls"] += 1
+                return None
+
+            n_blocks = kv_len // r
+            if cache is None:
+                blocks = raw_k[:, : n_blocks * r].reshape(B, n_blocks, r, self.head_dim)
+                block_keys = blocks.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
+                block_keys = self.block_rope(self.k_layernorm(block_keys))
+            elif pad is None:
+                block_keys = cache.values[:, 0, r - 1 : n_blocks * r : r]
+            else:
+                ends = pad[:, None] + mx.arange(r - 1, n_blocks * r, r)
+                ends = mx.minimum(ends, kv_len - 1)[..., None]
+                block_keys = mx.take_along_axis(cache.values[:, 0], ends, axis=1)
+
+            q = self.q_layernorm(q).transpose(0, 2, 1, 3)
+            q = self.rope(q, offset=offset).astype(mx.float32)
+
+            if isinstance(offset, int):
+                n_complete_all = (offset + 1 + mx.arange(S)) // r
+                all_visible = offset + 1 >= n_blocks * r
+            else:
+                q_pos = offset.reshape(-1, 1) + mx.arange(S)
+                n_complete_all = mx.maximum(q_pos + 1, 0) // r
+                all_visible = False
+            n_complete_all = mx.broadcast_to(n_complete_all, (B, S))
+
+            # Materialize shared block_keys & queries once so tiles stay bounded in RAM.
+            mx.eval(block_keys, q, n_complete_all)
+
+            k = min(self.block_topk, n_blocks)
+            step = max(st.key_step, k)
+            inv_sqrt_d = 1.0 / math.sqrt(self.head_dim)
+            max_in_flight = max(1, st.max_in_flight)
+
+            tok_parts: list[mx.array] = []
+            valid_parts: list[mx.array] = []
+            pending: deque[tuple[mx.array, mx.array]] = deque()
+            n_tiles = 0
+
+            for qa in range(0, S, q_tile):
+                qb = min(S, qa + q_tile)
+                q_sub = q[:, :, qa:qb, :]
+                n_comp = n_complete_all[:, qa:qb]
+                best = ids = None
+                for s0 in range(0, n_blocks, step):
+                    kb = block_keys[:, s0 : s0 + step]
+                    if best is not None:
+                        kb = mx.depends(kb, best)
+                    scores = q_sub @ kb[:, None].astype(mx.float32).swapaxes(-1, -2)
+                    scores = mx.maximum(scores, 0).sum(axis=1) * inv_sqrt_d
+                    cols = mx.arange(s0, s0 + kb.shape[1])
+                    if not all_visible:
+                        scores = mx.where(cols < n_comp[..., None], scores, -mx.inf)
+                    cols = mx.broadcast_to(cols, scores.shape)
+                    if best is not None:
+                        scores = mx.concatenate([best, scores], axis=-1)
+                        cols = mx.concatenate([ids, cols], axis=-1)
+                    top = mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
+                    top = mx.stop_gradient(top)
+                    best = mx.take_along_axis(scores, top, axis=-1)
+                    ids = mx.take_along_axis(cols, top, axis=-1)
+
+                ids = mx.concatenate([ids, n_comp[..., None]], axis=-1)
+                tok = (ids[..., None] * r + mx.arange(r)).reshape(B, qb - qa, -1)
+                if pad is not None:
+                    tok = tok + pad[:, None, None]
+                picked = mx.concatenate(
+                    [best > -mx.inf, mx.ones((B, qb - qa, 1), mx.bool_)], axis=-1
+                )
+                valid = mx.repeat(picked, r, axis=-1) & (
+                    tok <= mx.arange(kv_len - S + qa, kv_len - S + qb)[:, None]
+                )
+                tok_part = mx.minimum(tok, kv_len - 1)
+                valid_part = mx.stop_gradient(valid)
+
+                if max_in_flight <= 1:
+                    mx.eval(tok_part, valid_part)
+                else:
+                    mx.async_eval(tok_part, valid_part)
+                    pending.append((tok_part, valid_part))
+                    if len(pending) >= max_in_flight:
+                        mx.eval(*pending.popleft())
+
+                tok_parts.append(tok_part)
+                valid_parts.append(valid_part)
+                n_tiles += 1
+
+            while pending:
+                mx.eval(*pending.popleft())
+
+            st.counters["tiled_calls"] += 1
+            st.counters["tiles"] += n_tiles
+            return mx.concatenate(tok_parts, axis=1), mx.concatenate(valid_parts, axis=1)
+
+    _TiledQSAIndexer.__name__ = f"_Tiled{orig_cls.__name__}"
+    _TiledQSAIndexer.__qualname__ = _TiledQSAIndexer.__name__
+    _TILED_INDEXER_CLASS_CACHE[orig_cls] = _TiledQSAIndexer
+    return _TiledQSAIndexer
+
+
+def install_tiled_qsa_indexer(
+    model: Any,
+    *,
+    q_tile: int = DEFAULT_QSA_INDEXER_Q_TILE,
+    max_in_flight: int = DEFAULT_MAX_IN_FLIGHT,
+    key_step: int = DEFAULT_QSA_INDEXER_KEY_STEP,
+    min_blocks: int = DEFAULT_QSA_INDEXER_MIN_BLOCKS,
+) -> dict[str, Any]:
+    """Attach query-row tiled ``QSAIndexer`` subclasses to all QSA attention layers."""
+    q_tile_i = max(16, int(q_tile))
+    mif_i = max(1, int(max_in_flight))
+    key_step_i = max(512, int(key_step))
+    min_blocks_i = max(0, int(min_blocks))
+
+    counters: dict[str, Any] = {
+        "installed": True,
+        "layers": 0,
+        "q_tile": q_tile_i,
+        "max_in_flight": mif_i,
+        "tiled_calls": 0,
+        "passthrough_calls": 0,
+        "tiles": 0,
+    }
+    attn_modules = _iter_qsa_attention_modules(model)
+    n_layers = 0
+    for layer_idx, attn in attn_modules:
+        indexer = getattr(attn, "indexer", None)
+        if indexer is None:
+            continue
+        n_layers += 1
+        existing: Optional[_TiledQSAIndexerState] = getattr(
+            indexer, "_qsa_tiled_indexer_state", None
+        )
+        if existing is not None:
+            existing.counters = counters
+            existing.layer_idx = layer_idx
+            existing.q_tile = q_tile_i
+            existing.max_in_flight = mif_i
+            existing.key_step = key_step_i
+            existing.min_blocks = min_blocks_i
+            continue
+        orig_cls = type(indexer)
+        tiled_cls = _get_tiled_qsa_indexer_class(orig_cls)
+        indexer._qsa_tiled_indexer_state = _TiledQSAIndexerState(
+            counters,
+            orig_cls,
+            layer_idx,
+            q_tile=q_tile_i,
+            max_in_flight=mif_i,
+            key_step=key_step_i,
+            min_blocks=min_blocks_i,
+        )
+        indexer.__class__ = tiled_cls
+
+    counters["layers"] = n_layers
+    return counters
+
+
+def uninstall_tiled_qsa_indexer(model: Any) -> None:
+    """Restore original ``QSAIndexer`` classes and detach tiled indexer state from ``model``."""
+    for _, attn in _iter_qsa_attention_modules(model):
+        indexer = getattr(attn, "indexer", None)
+        if indexer is None:
+            continue
+        existing: Optional[_TiledQSAIndexerState] = getattr(
+            indexer, "_qsa_tiled_indexer_state", None
+        )
+        if existing is not None:
+            indexer.__class__ = existing.orig_cls
+            try:
+                delattr(indexer, "_qsa_tiled_indexer_state")
             except AttributeError:
                 pass

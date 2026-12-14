@@ -36,7 +36,7 @@ def _layers_mod(pkg: Any) -> Any:
 _QWEN_MOD = _layers_mod(qwen3_next)
 _STOCK_SDPA = getattr(_QWEN_MOD, "scaled_dot_product_attention", None)
 
-BYTES_PER_SCORE: int = 12  # qmm + mx.where + fp32 softmax peak for quantized SDPA
+BYTES_PER_SCORE: int = 6  # empirically calibrated bf16 quantized SDPA peak (~5.5 B/score at max_in_flight=2)
 MIN_QUERY_ROWS: int = 16
 DEFAULT_BUDGET_MB: float = 384.0
 DEFAULT_MAX_IN_FLIGHT: int = 2
