@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- **macOS `> 2 GiB` prefix-cache restore fix:** Read `state.bin` via 64 MiB `F_NOCACHE` `os.preadv` chunks in both `dense/prefix_state_cache.py` and `qwen4_fast/prefix_cache.py`, avoiding Darwin's `INT32_MAX` (2.00 GiB) `EINVAL` error on `> 74k`-token `qwen4-35b:turbo` (and `> 100k` dense) snapshots and cutting long-context multi-turn restore times from ~200s cold prefills to ~2.3–3.4s.
+- **One-command dense model setup (`nvspool pull qwen38-27b`):** Added `nvspool pull qwen38-27b` (plus `--find` and `--download-only`) to automatically reuse or download `mlx-community/Qwen3.8-27B-4bit`, pack into `~/.nvspool/models/qwen38-27b` with bundled MTP + FR-Spec, and verify integrity.
+- **Docs polish (`README.md` & `docs/DENSE.md`):** Clarified the isolated Qwen4 + Qwen3.8 venv requirement right in Quick Start and aligned `docs/DENSE.md` paths with `~/.nvspool/models/qwen38-27b`.
+
 ## 0.2.0
 
 - **Lossless 4-bit Dense runtime (`nvspool dense` / `qwen38-27b`):** Run `Qwen3.8-27B` in `15.7–18.1 GiB` peak OS RAM all the way through `128k` context at `54–75 tok/s` (`512–8k`, `38 tok/s` @ `32k`, `16 tok/s` @ `128k`) via `F_NOCACHE` `DiskEmbedTokens`, 2-in-flight async Blocked Q-SDPA, load-time fused GDN `in_proj`, zero-copy `ReplaySSM`, 1-sync pipelined MTP with SVIP adaptive depth, prompt-dynamic BPE `FRSpecLMHead`, and NVMe `PrefixStateCache` (with owner-only `0700`/`0600` permissions).

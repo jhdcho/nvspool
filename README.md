@@ -10,7 +10,7 @@ You can use it three ways: as an OpenAI-compatible server on `127.0.0.1:11500` (
 Continue, Open WebUI or any OpenAI SDK), as an offline browser chat app served from the same port,
 or as a terminal chat.
 
-[Install & quick start](#install--quick-start) · [Models & strategies](#models--strategies) · [Get a model](#get-a-model) · [Qwen4 & MTP setup](#try-qwen4-35b-a3b-preview) · [Dense 4-bit (`nvspool dense`)](docs/DENSE.md) · [Run & API](#run) · [Benchmarks](#benchmarks) · [Accuracy](#accuracy-tests-run) · [How it works](#background--how-it-works)
+[Install & quick start](#install--quick-start) · [Models & strategies](#models--strategies) · [Get a model](#get-a-model) · [Qwen4 & MTP setup](#try-qwen4-35b-a3b--qwen38-27b-preview) · [Dense 4-bit (`nvspool dense`)](docs/DENSE.md) · [Run & API](#run) · [Benchmarks](#benchmarks) · [Accuracy](#accuracy-tests-run) · [How it works](#background--how-it-works)
 
 **Built on Apple MLX:** NVSpool runs directly on Apple's [MLX](https://github.com/ml-explore/mlx)
 and [mlx-lm](https://github.com/ml-explore/mlx-lm) (not llama.cpp/GGUF) to take advantage of Apple
@@ -19,7 +19,7 @@ Silicon's unified memory and Metal kernels, using 4-bit MLX checkpoints from
 support tracks `mlx-lm` (currently pinned at MLX `0.32.2` / `mlx-lm 0.31.3` to match the benchmarks
 below; Qwen4 uses the preview `mlx-lm` workaround until `mlx-lm 0.33` ships on PyPI).
 
-Status: 0.1, in development. Apple silicon only. Tested on an M4 Max with 36 GB; 16 GB is the
+Status: 0.2, in development. Apple silicon only. Tested on an M4 Max with 36 GB; 16 GB is the
 intended minimum and hasn't been tested yet.
 
 ## Install & quick start
@@ -34,6 +34,11 @@ uv tool install "nvspool[serve]"     # or: pip install "nvspool[serve]"
 `[serve]` installs FastAPI and uvicorn, which `serve` and `app` need. For terminal-only `nvspool run`,
 `pip install nvspool` is enough.
 
+> **Using `Qwen4-35B-A3B` or `Qwen3.8-27B`?** Both require `mlx-lm >= 0.33` (PR `#2140`), so use
+> the 3-line isolated venv setup in [Try Qwen4-35B-A3B & Qwen3.8-27B](#try-qwen4-35b-a3b--qwen38-27b-preview)
+> below until `mlx-lm 0.33` ships on PyPI. (`Qwen3.6-35B-A3B`, `Gemma 4`, and `GLM-4.7-Flash` work
+> straight out of `uv tool install "nvspool[serve]"`.)
+
 *(Developing from source: `git clone https://github.com/jhdcho/nvspool && cd nvspool && uv sync --extra serve`,
 then prefix commands with `uv run`.)*
 
@@ -44,9 +49,9 @@ then prefix commands with `uv run`.)*
 ```bash
 # 1. Default (bare model name — aim for < 10 GB RAM, leaves room for IDEs & browsers)
 nvspool pull qwen36-35b && nvspool app qwen36-35b   # 7.6–8.3 GB (short–20k)
-nvspool app qwen4-35b          # 7.7–9.2 GiB (short–34.5k), 10.6 / 13.9 GiB (64k/128k)
-nvspool app gemma4-26b         # 6–9.4 GB (use --ram-gb 6 on 16 GB Macs)
-nvspool app glm47-flash        # 8.9 GB (20k)
+nvspool pull qwen4-35b  && nvspool app qwen4-35b    # 7.7–9.2 GiB (short–34.5k), 10.6 / 13.9 GiB (64k/128k)
+nvspool pull gemma4-26b && nvspool app gemma4-26b   # 6–9.4 GB (use --ram-gb 6 on 16 GB Macs)
+nvspool pull glm47-flash && nvspool app glm47-flash # 8.9 GB (20k)
 #    (Inkling 2 Mini is available on the `feat/inkling2-mini` preview branch pending mlx-lm#2086)
 
 # 2. :turbo (~20–24 GB RAM, 100% lossless 8/8 experts + Fixed D=5 MTP, 106–121 tok/s up to 128k)
@@ -54,6 +59,7 @@ nvspool pull qwen4-35b --with-mtp
 nvspool app qwen4-35b:turbo    # routes automatically to the accelerated MTP engine
 
 # 3. Dense 1-mode default (~16–18 GB lossless 4-bit through 128k context, 54–75 tok/s)
+nvspool pull qwen38-27b
 nvspool app qwen38-27b         # routes automatically to `nvspool dense` (see docs/DENSE.md)
 ```
 
@@ -78,7 +84,7 @@ from SSD (1.51 GiB stays in RAM), running in **7.7 GB peak RAM** (`23.5 tok/s` d
 `765 tok/s` prefill and `9.2 GB` peak RAM at 34.5k context on an external NVMe SSD). Passing
 **`qwen4-35b:turbo`** to `nvspool app` or `nvspool serve` automatically routes to the accelerated
 `nvspool qwen4-fast` MTP engine (`21.1–24.4 GiB` through `128k`). See
-[Try Qwen4-35B-A3B (preview)](#try-qwen4-35b-a3b-preview) below for exact setup commands.  
+[Try Qwen4-35B-A3B (preview)](#try-qwen4-35b-a3b--qwen38-27b-preview) below for exact setup commands.  
 ² **`Qwen3.8-27B` (`qwen38-27b`)** is a dense 27B hybrid model (`48×` GDN + `16×` GQA) with
 built-in MTP weights — `nvspool app qwen38-27b` and `nvspool serve qwen38-27b` route directly to
 `nvspool dense` ([docs/DENSE.md](docs/DENSE.md)).
@@ -210,14 +216,14 @@ overwrites a directory that holds something else. [docs/STORAGE.md](https://gith
 lower-level `pack`, `index`, `verify` and `inspect` commands. `nvspool inspect <checkpoint>` reads
 only the headers and reports whether a model suits this approach.
 
-## Try Qwen4-35B-A3B (preview)
+## Try Qwen4-35B-A3B & Qwen3.8-27B (preview)
 
-Qwen4-35B-A3B needs a newer `mlx-lm` build than the pinned PyPI release (`ml-explore/mlx-lm#2140` /
-`mlx-lm >= 0.33`). Until `mlx-lm` ships on PyPI, install `nvspool` into a small isolated venv with
-the Qwen4 `mlx-lm` build (requires [uv](https://docs.astral.sh/uv/)):
+`Qwen4-35B-A3B` and `Qwen3.8-27B` need a newer `mlx-lm` build than the pinned PyPI release
+(`ml-explore/mlx-lm#2140` / `mlx-lm >= 0.33`). Until `mlx-lm 0.33` ships on PyPI, install `nvspool`
+into a small isolated venv with the preview `mlx-lm` build (requires [uv](https://docs.astral.sh/uv/)):
 
 ```bash
-# 1. Isolated venv with Qwen4-capable mlx-lm + nvspool
+# 1. Isolated venv with Qwen4 + Qwen3.8 capable mlx-lm + nvspool
 uv venv ~/.nvspool-qwen4 --python 3.13
 uv pip install --python ~/.nvspool-qwen4/bin/python \
   "mlx>=0.32.4" \
@@ -225,20 +231,14 @@ uv pip install --python ~/.nvspool-qwen4/bin/python \
   fastapi uvicorn
 uv pip install --python ~/.nvspool-qwen4/bin/python --no-deps nvspool
 
-# 2. Pull Qwen4-35B-A3B + optional 0.45 GiB Q4 MTP sidecar (HTTP-Range extracted from official repo)
+# 2a. Pull & run Qwen4-35B-A3B (+ optional 0.45 GiB Q4 MTP sidecar for :turbo)
 ~/.nvspool-qwen4/bin/nvspool pull qwen4-35b --with-mtp
-#    (Add `--storage shared` if you want a ~1.5 GB shared index instead of packing a fast copy;
-#     if you already created a store via `nvspool app --from <dir>`, add the MTP sidecar with:
-#     `~/.nvspool-qwen4/bin/nvspool qwen4-fast fetch-mtp --store-dir <store-dir>`.)
+~/.nvspool-qwen4/bin/nvspool app qwen4-35b:turbo   # ~21–24 GiB RAM up to 128k, 72–121 tok/s MTP
+~/.nvspool-qwen4/bin/nvspool app qwen4-35b         # < 10 GB default (top4, cap=71, ~7.7 GiB RAM)
 
-# 3a. High-speed :turbo Web UI + OpenAI API (~21–24 GiB RAM up to 128k, 106–121 tok/s Fixed D=5 MTP)
-~/.nvspool-qwen4/bin/nvspool app qwen4-35b:turbo
-
-# 3b. Standard < 10 GB NVSpool browser app (bare name — default top4, cap=71, ~7.7 GiB RAM)
-~/.nvspool-qwen4/bin/nvspool app qwen4-35b
-
-# 3c. Optional power-user < 10 GB accelerated preset (cap=90, ~8.8 GiB RAM, 25.5–28.7 tok/s)
-~/.nvspool-qwen4/bin/nvspool app qwen4-35b:top4fast
+# 2b. Pull & run Qwen3.8-27B (lossless 4-bit dense, built-in MTP, ~15.7–18.1 GiB up to 128k)
+~/.nvspool-qwen4/bin/nvspool pull qwen38-27b
+~/.nvspool-qwen4/bin/nvspool app qwen38-27b
 ```
 
 - `nvspool app` and `nvspool serve` run a **unified single-server switcher** (`http://127.0.0.1:11500/`)

@@ -69,35 +69,46 @@ Paired greedy evaluation across 200 held-out items (`50` each from `math`, `mmlu
 
 ## Usage Guide (CLI, Web UI, and OpenCode / OpenAI Clients)
 
-### 1. Pack & Verify a 4-Bit Dense Checkpoint
+### 1. Quick Setup (`nvspool pull qwen38-27b`)
+
+Using the Qwen4/Qwen3.8 isolated venv from [README.md](../README.md#try-qwen4-35b-a3b--qwen38-27b-preview):
 
 ```bash
-nvspool dense pack ~/models/Qwen3.8-27B-4bit ~/nvspool-stores/qwen38-27b \
-  --mtp ~/models/Qwen3.8-27B-MTP-4bit \
-  --fr-spec-shortlist 32768
-nvspool dense verify ~/nvspool-stores/qwen38-27b
+# Downloads mlx-community/Qwen3.8-27B-4bit (MTP weights bundled), packs to ~/.nvspool/models/qwen38-27b, and verifies
+nvspool pull qwen38-27b
+
+# Launch unified browser chat UI + OpenAI API on http://127.0.0.1:11500
+nvspool app qwen38-27b
 ```
 
-Packing produces `manifest.json`, `config.json` (vision tower stripped), `embed.bin`, `core.safetensors`, optional `mtp.safetensors`, and a data-free BPE `fr_spec_32768.npz`.
+*(Manual pack from an existing local 4-bit checkpoint:)*
+
+```bash
+hf download mlx-community/Qwen3.8-27B-4bit --local-dir ~/models/Qwen3.8-27B-4bit
+nvspool dense pack ~/models/Qwen3.8-27B-4bit ~/.nvspool/models/qwen38-27b --fr-spec-shortlist 32768
+nvspool dense verify ~/.nvspool/models/qwen38-27b
+```
+
+Packing produces `manifest.json`, `config.json` (vision tower stripped), `embed.bin`, `core.safetensors`, `mtp.safetensors` (extracted automatically when bundled, or pass `--mtp <dir>` for a separate MTP directory), and a data-free BPE `fr_spec_32768.npz`.
 
 ### 2. Terminal Chat (`nvspool dense run`)
 
 ```bash
 # Single-shot prompt
-nvspool dense run ~/nvspool-stores/qwen38-27b --prompt "Explain Gated DeltaNet briefly."
+nvspool dense run ~/.nvspool/models/qwen38-27b --prompt "Explain Gated DeltaNet briefly."
 
 # Interactive REPL (supports /stats, /sleep, /wake, /bye)
-nvspool dense run ~/nvspool-stores/qwen38-27b
+nvspool dense run ~/.nvspool/models/qwen38-27b
 ```
 
-### 3. OpenAI-Compatible Server & Browser App (`nvspool dense serve` / `app`)
+### 3. OpenAI-Compatible Server & Browser App (`nvspool serve` / `nvspool dense serve`)
 
 ```bash
-# Start OpenAI API + browser chat UI on http://127.0.0.1:11500
-nvspool dense serve ~/nvspool-stores/qwen38-27b --port 11500 --context 32768
+# Unified single-server switcher (recommended; supports switching to MoE/:turbo models too)
+nvspool serve qwen38-27b --port 11500 --context 65536
 
-# Or launch and open the browser automatically
-nvspool dense app ~/nvspool-stores/qwen38-27b --port 11500 --context 32768
+# Or standalone dense-only server
+nvspool dense serve ~/.nvspool/models/qwen38-27b --port 11500 --context 65536
 ```
 
 To connect **OpenCode**, Cline, Continue, or any OpenAI SDK:

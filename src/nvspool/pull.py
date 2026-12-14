@@ -143,6 +143,117 @@ def _default_fetch_mtp(out_dir, *, log=print):
     return fetch_and_quantize_qwen4_mtp(out_dir, log=log)
 
 
+_DENSE_PROFILES = {
+    "qwen38-27b": {
+        "name": "qwen38-27b",
+        "repo": "mlx-community/Qwen3.8-27B-4bit",
+        "size_gb": 14.3,
+        "model_types": ("qwen3_5",),
+    },
+}
+
+
+class _DensePullProfile:
+    """Minimal profile shim for `find_existing()` on dense 4-bit checkpoints."""
+
+    def __init__(self, spec):
+        self.name = spec["name"]
+        self.repo = spec["repo"]
+        self.size_gb = spec["size_gb"]
+        self.model_types = spec["model_types"]
+
+
+def _is_ready_dense_store(path):
+    p = Path(path)
+    return (p / "manifest.json").is_file() and (p / "core.safetensors").is_file() and (p / "embed.bin").is_file()
+
+
+def _default_pack_dense(src, out_dir, *, log=print):
+    from nvspool.dense.pack import pack_dense_checkpoint, verify_dense_store
+
+    pack_dense_checkpoint(src, out_dir, fr_spec_shortlist=32768, overwrite=True, log=log)
+    res = verify_dense_store(out_dir)
+    if not res.get("passed"):
+        raise RuntimeError(f"dense store verification failed at {out_dir}: {res}")
+    return str(out_dir)
+
+
+def _pull_dense(
+    spec,
+    *,
+    repo=None,
+    revision=None,
+    storage_mode="fast",
+    store_dir=None,
+    download_dir=None,
+    keep_download=False,
+    download_only=False,
+    force_download=False,
+    with_mtp=False,
+    search_roots=None,
+    download_fn=_default_download,
+    pack_dense_fn=_default_pack_dense,
+    free_gb_fn=_free_gb,
+    log=print,
+):
+    name = spec["name"]
+    if with_mtp:
+        log(f"{name}: MTP weights are already bundled in {repo or spec['repo']} (--with-mtp not needed)")
+    if storage_mode != "fast" and not download_only:
+        raise SystemExit(f"{name}: dense runtime requires --storage fast (default)")
+
+    explicit_selector = bool(repo or revision or force_download)
+    out_dir = Path(store_dir or (home() / "models" / name)).expanduser()
+
+    if not download_only and _is_ready_dense_store(out_dir):
+        if explicit_selector:
+            raise SystemExit(
+                f"{out_dir} already holds a dense store; pass a fresh --store-dir when using "
+                "--repo, --revision, or --force-download"
+            )
+        log(f"{name}: dense store already ready at {out_dir}")
+        return str(out_dir)
+
+    src = None
+    owned_dl_dir = False
+
+    if not explicit_selector and not download_only:
+        existing = find_existing(_DensePullProfile(spec), search_roots=search_roots)
+        if existing:
+            src = existing[0]
+            log(f"found existing checkpoint at {src}")
+
+    if src is None:
+        repo_id = repo or spec["repo"]
+        dl_dir = Path(download_dir or (home() / "downloads" / name)).expanduser()
+        need_gb = spec["size_gb"] * (1.1 if download_only else 2.1)
+        if need_gb > 0:
+            free = free_gb_fn(dl_dir)
+            if free < need_gb:
+                raise SystemExit(
+                    f"not enough free space at {dl_dir}: need about {need_gb:.1f} GB, have {free:.1f} GB free"
+                )
+        owned_dl_dir = not dl_dir.exists()
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        log(f"downloading {repo_id} -> {dl_dir}")
+        download_fn(repo_id, dl_dir, revision)
+        src = dl_dir
+
+    if download_only:
+        log(f"downloaded standard checkpoint to {src}")
+        return str(src)
+
+    log(f"packing dense store -> {out_dir}")
+    ready = pack_dense_fn(src, out_dir, log=log)
+
+    if owned_dl_dir and not keep_download:
+        shutil.rmtree(src, ignore_errors=True)
+        log(f"removed temporary download {src} (use --keep-download to keep both)")
+
+    log(f"ready: {ready} (dense copy)")
+    return str(ready)
+
+
 def pull(
     model,
     *,
@@ -159,10 +270,29 @@ def pull(
     search_roots=None,
     download_fn=_default_download,
     fetch_mtp_fn=None,
+    pack_dense_fn=_default_pack_dense,
     free_gb_fn=_free_gb,
     log=print,
 ):
-    """Download (or reuse) a checkpoint for `model` and set up NVSpool's fast or shared store."""
+    """Download (or reuse) a checkpoint for `model` and set up NVSpool's fast, shared, or dense store."""
+    if model in _DENSE_PROFILES:
+        return _pull_dense(
+            _DENSE_PROFILES[model],
+            repo=repo,
+            revision=revision,
+            storage_mode=storage_mode,
+            store_dir=store_dir,
+            download_dir=download_dir,
+            keep_download=keep_download,
+            download_only=download_only,
+            force_download=force_download,
+            with_mtp=with_mtp,
+            search_roots=search_roots,
+            download_fn=download_fn,
+            pack_dense_fn=pack_dense_fn,
+            free_gb_fn=free_gb_fn,
+            log=log,
+        )
     p = resolve(model)
     if storage_mode not in storage.STORAGES:
         raise SystemExit(f"--storage {storage_mode!r}: use fast or shared")
@@ -247,7 +377,7 @@ def main(argv):
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("model", nargs="?", default="qwen36-35b",
-                    help="profile name (qwen36-35b, qwen4-35b, gemma4-26b, glm47-flash)")
+                    help="profile name (qwen36-35b, qwen4-35b, qwen38-27b, gemma4-26b, glm47-flash)")
     ap.add_argument("--repo", help="override Hugging Face repository id")
     ap.add_argument("--revision", help="pin a specific Hugging Face commit or tag")
     ap.add_argument("--storage", choices=storage.STORAGES, default="fast",
@@ -264,7 +394,10 @@ def main(argv):
     a = ap.parse_args(argv)
 
     if a.find:
-        p = resolve(a.model)
+        if a.model in _DENSE_PROFILES:
+            p = _DensePullProfile(_DENSE_PROFILES[a.model])
+        else:
+            p = resolve(a.model)
         hits = find_existing(p)
         if not hits:
             print(f"no existing local copy of {p.name} found in LM Studio or Hugging Face caches")
