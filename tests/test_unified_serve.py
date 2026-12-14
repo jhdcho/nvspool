@@ -81,6 +81,9 @@ class TestUnifiedServe(unittest.TestCase):
         self.assertEqual(backend_for("qwen38-27b", None), "dense")
         self.assertEqual(backend_for("qwen38-27b", "exact"), "dense")
         self.assertEqual(backend_for("gemma4-26b", "top4"), "standard")
+        self.assertEqual(backend_for("gemma4-26b", "turbo"), "moe_turbo")
+        self.assertEqual(backend_for("qwen36-35b", "turbo"), "moe_turbo")
+        self.assertEqual(backend_for("glm47-flash", "turbo"), "moe_turbo")
 
     def test_discover_unified_catalog_moe_turbo_and_dense(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -106,9 +109,10 @@ class TestUnifiedServe(unittest.TestCase):
                 self.assertEqual(split_name(f"qwen4-35b:{s}"), ("qwen4-35b", s))
 
             g4 = cat["gemma4-26b"]
-            # Non-MTP MoE models expose only their default mode in primary dropdown
-            self.assertEqual(g4["model_names"], ["gemma4-26b:top4"])
-            self.assertGreater(len(g4["strategies"]), 1)
+            # MoE models with accelerated_strategies=["turbo"] expose Default + :turbo in primary dropdown
+            self.assertEqual(g4["model_names"], ["gemma4-26b:top4", "gemma4-26b:turbo"])
+            self.assertIn("turbo", g4["strategies"])
+            self.assertGreater(len(g4["strategies"]), 2)
 
             # Without MTP sidecar, qwen4-35b exposes only default mode in primary dropdown
             no_mtp_root = root / "no-mtp"

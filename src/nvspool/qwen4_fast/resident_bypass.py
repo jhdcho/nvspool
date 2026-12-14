@@ -18,6 +18,8 @@ from typing import Any, Optional
 import mlx.core as mx
 
 _BYPASS_CLASSES: dict[type, type] = {}
+_SPLIT_EXPERTS_CLASSES: dict[type, type] = {}
+_SPLIT_ROUTER_CLASSES: dict[type, type] = {}
 _STATE_ATTR = "_qwen4_resident_bypass_state"
 _SORT_MIN_INDICES = 64
 
@@ -134,6 +136,78 @@ def _make_bypass_class(orig_cls: type) -> type:
     return cls
 
 
+def _bypass_split_router_call(self: Any, x: mx.array) -> tuple[mx.array, mx.array]:
+    """Zero-sync pure-GPU router forward for split-router models (e.g. Gemma 4)."""
+    ctx = self._qwen4_bypass_ctx
+    adapter = ctx["runtime"].adapter
+    k_override = ctx["resident_top_k"]
+    rank, gates = adapter.scores(self, x)
+    if k_override is None:
+        inds = adapter.wanted(self, gates)
+    else:
+        inds = mx.argpartition(-rank, k_override - 1, axis=-1)[..., :k_override]
+    w = adapter.weights(self, gates, inds)
+    return inds, w
+
+
+def _bypass_split_experts_call(
+    self: Any,
+    x: mx.array,
+    top_k_indices: mx.array,
+    top_k_weights: mx.array,
+) -> mx.array:
+    """Zero-sync pure-GPU experts forward for split-router models (e.g. Gemma 4)."""
+    ctx = self._qwen4_bypass_ctx
+    pooled = ctx["pooled"]
+    adapter = ctx["runtime"].adapter
+    slot_map = ctx["slot_map"]
+    stats = ctx["stats"]
+
+    slot_inds = top_k_indices.astype(mx.uint32) if slot_map is None else slot_map[top_k_indices]
+    y = _gather_resident(pooled, x, pooled._bank.slots, slot_inds, stats)
+    out = adapter.combine(self, x, y, top_k_weights)
+
+    stats["calls"] += 1
+    stats["host_syncs_avoided"] += 1
+    return out
+
+
+def _make_split_router_class(orig_cls: type) -> type:
+    cls = _SPLIT_ROUTER_CLASSES.get(orig_cls)
+    if cls is None:
+        cls = type(
+            f"ResidentBypassRouter{orig_cls.__name__}",
+            (orig_cls,),
+            {"__call__": _bypass_split_router_call, "_is_qwen4_resident_bypass": True},
+        )
+        _SPLIT_ROUTER_CLASSES[orig_cls] = cls
+    return cls
+
+
+def _make_split_experts_class(orig_cls: type) -> type:
+    cls = _SPLIT_EXPERTS_CLASSES.get(orig_cls)
+    if cls is None:
+        cls = type(
+            f"ResidentBypassExperts{orig_cls.__name__}",
+            (orig_cls,),
+            {"__call__": _bypass_split_experts_call, "_is_qwen4_resident_bypass": True},
+        )
+        _SPLIT_EXPERTS_CLASSES[orig_cls] = cls
+    return cls
+
+
+def _resolve_split_experts(runtime: Any, layer: int) -> Any:
+    """Locate the sibling experts module for a split-router MoE layer (e.g. Gemma 4)."""
+    from nvspool.core import _resolve_compat
+
+    man = getattr(runtime, "man", None) or {}
+    for meta in man.get("moe_layers") or ():
+        if int(meta["layer"]) == int(layer):
+            mod, _ = _resolve_compat(runtime.model, meta["prefix"])
+            return mod
+    raise RuntimeError(f"layer {layer}: split-router experts module not found in manifest")
+
+
 def _expected_experts(runtime: Any, pooled: Any) -> int:
     man = getattr(runtime, "man", None)
     if isinstance(man, dict) and "experts" in man:
@@ -161,10 +235,7 @@ def install_resident_bypass(
     adapter = getattr(runtime, "adapter", None)
     if adapter is None:
         raise ValueError("install_resident_bypass requires a Level-2 runtime with an active router adapter")
-    if getattr(adapter, "split", False):
-        raise ValueError(
-            f"install_resident_bypass does not support split-router adapters ({getattr(adapter, 'name', type(adapter).__name__)!r})"
-        )
+    is_split = bool(getattr(adapter, "split", False))
 
     pooled_map = getattr(runtime, "pooled", None) or {}
     blocks_map = getattr(runtime, "blocks", None) or {}
@@ -176,13 +247,14 @@ def install_resident_bypass(
         raise ValueError(f"resident_top_k must be positive when specified; got {k_override}")
 
     # Phase 1: strictly validate all layers before mutating any block instance
-    layer_plans: list[tuple[int, Any, Any, Optional[mx.array]]] = []
+    layer_plans: list[tuple[int, Any, Any, Any, Optional[mx.array]]] = []
     identity_layers = 0
     for layer in sorted(pooled_map.keys()):
         if layer not in blocks_map:
             raise RuntimeError(f"layer {layer}: present in runtime.pooled but missing from runtime.blocks")
         pooled = pooled_map[layer]
         block = blocks_map[layer]
+        experts_mod = _resolve_split_experts(runtime, layer) if is_split else None
         n_experts = _expected_experts(runtime, pooled)
 
         if pooled.path != "C":
@@ -221,7 +293,7 @@ def install_resident_bypass(
             slot_map = mx.array([int(slot_of[e]) for e in range(n_experts)], dtype=mx.uint32)
             mx.eval(slot_map)
 
-        layer_plans.append((layer, block, pooled, slot_map))
+        layer_plans.append((layer, block, experts_mod, pooled, slot_map))
 
     # Phase 2: attach instance-level zero-sync bypass subclasses
     stats: dict[str, Any] = {
@@ -235,9 +307,7 @@ def install_resident_bypass(
     }
     saved_classes: list[tuple[Any, type]] = []
 
-    for _, block, pooled, slot_map in layer_plans:
-        orig_cls = type(block)
-        saved_classes.append((block, orig_cls))
+    for _, block, experts_mod, pooled, slot_map in layer_plans:
         ctx = {
             "runtime": runtime,
             "pooled": pooled,
@@ -245,8 +315,20 @@ def install_resident_bypass(
             "slot_map": slot_map,
             "stats": stats,
         }
-        object.__setattr__(block, "_qwen4_bypass_ctx", ctx)
-        block.__class__ = _make_bypass_class(orig_cls)
+        if is_split:
+            router_cls = type(block)
+            experts_cls = type(experts_mod)
+            saved_classes.append((block, router_cls))
+            saved_classes.append((experts_mod, experts_cls))
+            object.__setattr__(block, "_qwen4_bypass_ctx", ctx)
+            object.__setattr__(experts_mod, "_qwen4_bypass_ctx", ctx)
+            block.__class__ = _make_split_router_class(router_cls)
+            experts_mod.__class__ = _make_split_experts_class(experts_cls)
+        else:
+            orig_cls = type(block)
+            saved_classes.append((block, orig_cls))
+            object.__setattr__(block, "_qwen4_bypass_ctx", ctx)
+            block.__class__ = _make_bypass_class(orig_cls)
 
     object.__setattr__(
         runtime,

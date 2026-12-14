@@ -8,6 +8,7 @@ repo = "mlx-community/Qwen3.6-35B-A3B-4bit"
 size_gb = 20.4
 model_types = ["qwen3_5_moe"]
 packed = "models/qwen36-35b"
+accelerated_strategies = ["turbo"]
 strategy = "top4"        # exact | top6 | top4 | fill71
 ram_gb = 10              # 10 -> cap 71, 15 -> cap 136; or set cap directly
 prefix_cache_gb = 1.0
@@ -57,6 +58,7 @@ size_gb = 15.3
 model_types = ["gemma4", "gemma4_text"]
 packed = "models/gemma4-26b"
 strategies = ["exact", "top4"]                           # 8 picks; top4 = the top 4
+accelerated_strategies = ["turbo"]
 strategy = "top4"
 ram_gb = 10
 tiers = { "10" = 50, "8" = 35, "6" = 20 }
@@ -78,6 +80,7 @@ size_gb = 16.9
 model_types = ["glm4_moe_lite"]
 packed = "models/glm47-flash"
 strategies = ["exact", "top2"]                           # 4 picks; top2 = the top 2 (top4 would be exact)
+accelerated_strategies = ["turbo"]
 strategy = "top2"
 ram_gb = 10
 tiers = { "10" = 20 }
@@ -88,6 +91,35 @@ context = 65536
 chunk = 2048
 attn_budget_mb = 256
 prefill = "layer_major"
+decode_prefetch = 2
+thinking = false
+path = "C"
+fast_decode = true
+
+[inkling2-mini]
+repo = "mlx-community/Inkling-2-Mini-4bit"
+size_gb = 17.3
+model_types = ["inkling2_loop", "inkling2"]
+packed = "models/inkling2-mini"
+strategies = ["top4", "exact"]                           # 8 picks; top4 first so UI/clients default to top4
+accelerated_strategies = ["turbo"]
+strategy = "top4"
+ram_gb = 10
+host_ram_tiers = { "16" = 8, "24" = 10 }                 # <=16 GB host -> 8 GB tier; 24+ GB host -> 10 GB tier
+# Asymmetric per-layer caps: bigger pool on looped NVFP4 core (6-17, visited 3x/tok),
+# smaller pool on 2x-heavier MXFP8 epilogue (20-23, visited 1x/tok).
+tiers = { "10" = { default = 44, "6-17" = 72, "20-23" = 28 }, "8" = { default = 34, "6-17" = 58, "20-23" = 22 }, "6" = { default = 24, "6-17" = 42, "20-23" = 16 } }
+prefix_cache_gb = 1.0
+prefix_entries = 6
+window = 32
+context = 65536
+chunk = 1024
+attn_budget_mb = 0                                       # Inkling 2 uses its own tiled relative_attention kernel
+prefill = "layer_major"
+prefill_macro_chunk = 8192
+prefill_overlap = true
+prefill_deterministic = true
+prefetch_min = 4096
 decode_prefetch = 2
 thinking = false
 path = "C"
