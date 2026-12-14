@@ -91,7 +91,9 @@ class TestQwen4FastPortable(unittest.TestCase):
         self.assertFalse(rk["enable_fr_spec"])
         self.assertEqual(rk["mtp_hidden_norm_group_size"], 2048)
         self.assertEqual(rk["mtp_pre_fc_norm_offset"], 0.0)
-        self.assertIsNone(rk["kv_bits"])
+        self.assertEqual(rk["kv_bits"], 4)
+        self.assertTrue(rk["enable_quantized_qsa"])
+        self.assertTrue(rk["enable_compact_qsa_indexer"])
         self.assertTrue(rk["enforce_qsa_active"])
 
         t4f = PRESETS["top4fast"]
@@ -99,6 +101,10 @@ class TestQwen4FastPortable(unittest.TestCase):
         self.assertFalse(t4f["runtime_kwargs"]["enable_mtp"])
         self.assertFalse(t4f["runtime_kwargs"]["enable_svip"])
         self.assertFalse(t4f["runtime_kwargs"]["enable_fr_spec"])
+        self.assertEqual(t4f["runtime_kwargs"]["kv_bits"], 4)
+        self.assertTrue(t4f["runtime_kwargs"]["enable_quantized_qsa"])
+        self.assertTrue(t4f["runtime_kwargs"]["enable_compact_qsa_indexer"])
+        self.assertIsNone(PRESETS["top4"]["runtime_kwargs"]["kv_bits"])
         self.assertTrue(hasattr(q4f, "Qwen4FastRuntime"))
 
     def test_profiles_default_top4_untouched_and_strategies_registered(self) -> None:
@@ -1144,6 +1150,156 @@ class TestQwen4ExpSyntheticParity(unittest.TestCase):
         self.assertLess(
             float(mx.max(mx.abs(logits_full[:, -1:, :] - logits_last)).item()), 1e-5
         )
+
+    def test_phase1_compact_indexer_quantized_qsa_and_mtp_q3(self) -> None:
+        """Verify Phase 1: exact CompactQSAIndexerCache (0.0 diff + trim + PSC), Q4 QSA Metal kernel, and Q3 MTP."""
+        from mlx_lm.models.cache import CacheList, KVCache, QuantizedKVCache
+
+        from nvspool.qwen4_fast.blocked_qsdpa import install_qsa_monitor, uninstall_qsa_monitor
+        from nvspool.qwen4_fast.mtp_fetch import fetch_and_quantize_qwen4_mtp
+        from nvspool.qwen4_fast.mtp_head import Qwen4MTPHead
+        from nvspool.qwen4_fast.prefix_cache import Qwen4PrefixStateCache
+        from nvspool.qwen4_fast.qsa_compact import (
+            CompactQSAIndexerCache,
+            indexed_attention_q4,
+            install_compact_qsa_indexer,
+            install_quantized_qsa,
+            uninstall_compact_qsa_indexer,
+            uninstall_quantized_qsa,
+        )
+
+        # 1. CompactQSAIndexerCache 0.0 bit-diff vs stock KVCache across chunks, decode, trim(5), and PrefixStateCache
+        model, _cfg = _build_synthetic_qwen4(seed=314)
+        model.eval()
+        mx.eval(model.parameters())
+        attn = next(
+            layer.self_attn
+            for layer in model.model.layers
+            if getattr(layer, "layer_type", None) == "full_attention"
+        )
+        attn.indexer.token_budget = 32
+        attn.indexer.block_topk = 32 // attn.indexer.compress_ratio
+        h_dim = int(model.args.text.hidden_size)
+
+        c_stock = KVCache()
+        c_comp = CompactQSAIndexerCache(compress_ratio=attn.indexer.compress_ratio)
+        chunks = [
+            mx.random.normal((1, s, h_dim), dtype=mx.bfloat16) * 0.1
+            for s in (19, 11, 7, 1, 6)
+        ]
+        x_after_trim = mx.random.normal((1, 5, h_dim), dtype=mx.bfloat16) * 0.1
+        mx.eval(*chunks, x_after_trim)
+
+        # Run stock path on c_stock
+        for ch in chunks:
+            _ = attn.indexer(ch, c_stock)
+        c_stock.trim(5)
+        tok_ref, val_ref = attn.indexer(x_after_trim, c_stock)
+        mx.eval(tok_ref, val_ref)
+
+        # Run compact path on c_comp (including trim(5) across r=4 block boundary)
+        comp_info = install_compact_qsa_indexer(model)
+        self.assertEqual(comp_info["layers"], 1)
+        for ch in chunks:
+            _ = attn.indexer(ch, c_comp)
+        c_comp.trim(5)
+        tok_got, val_got = attn.indexer(x_after_trim, c_comp)
+        mx.eval(tok_got, val_got)
+        self.assertTrue(bool(mx.array_equal(tok_ref, tok_got).item()))
+        self.assertTrue(bool(mx.array_equal(val_ref, val_got).item()))
+        self.assertEqual(c_comp.offset, c_stock.offset)
+
+        # 2. Quantized-QSA 4-bit KV + bitwise Metal kernel parity (if GPU) & full Attention + QSA monitor
+        mx.random.seed(99)
+        q_t = mx.random.normal((16, 6, 256), dtype=mx.bfloat16) * 0.1
+        k_f = mx.random.normal((2, 256, 256), dtype=mx.bfloat16) * 0.1
+        v_f = mx.random.normal((2, 256, 256), dtype=mx.bfloat16) * 0.1
+        k_q = mx.quantize(k_f, group_size=64, bits=4, mode="affine")
+        v_q = mx.quantize(v_f, group_size=64, bits=4, mode="affine")
+        k_d = mx.dequantize(*k_q, group_size=64, bits=4, mode="affine")
+        v_d = mx.dequantize(*v_q, group_size=64, bits=4, mode="affine")
+        idx_t = mx.random.randint(0, 256, (6, 64)).astype(mx.int32)
+        idx_t = mx.where(mx.arange(64)[None, :] < 60, idx_t, -1)
+        mx.eval(q_t, k_q, v_q, k_d, v_d, idx_t)
+
+        o_q4 = indexed_attention_q4(q_t, k_q, v_q, idx_t, 256**-0.5, group_size=64, bits=4)
+        if o_q4 is not None:
+            from mlx_lm.kernels import sparse_attention as sa
+
+            o_ref = sa.indexed_attention(q_t, k_d, v_d, idx_t, 256**-0.5)
+            mx.eval(o_q4, o_ref)
+            self.assertLess(
+                float(mx.max(mx.abs(o_q4.astype(mx.float32) - o_ref.astype(mx.float32))).item()),
+                2e-3,
+            )
+
+        # Verify Quantized-QSA + QSA monitor + PrefixStateCache save/restore on synthetic Qwen4 model
+        qsa_info = install_quantized_qsa(model)
+        mon = install_qsa_monitor(model)
+        self.assertEqual(qsa_info["layers"], 1)
+
+        def _make_q4_compact_cache() -> list[Any]:
+            cs = model.make_cache()
+            return [
+                CacheList(
+                    QuantizedKVCache(group_size=64, bits=4),
+                    CompactQSAIndexerCache(compress_ratio=attn.indexer.compress_ratio),
+                )
+                if hasattr(c, "caches")
+                else c
+                for c in cs
+            ]
+
+        ids_p = mx.array([[((i * 7 + 3) % 200) + 1 for i in range(48)]], dtype=mx.int32)
+        ids_s = mx.array([[((i * 11 + 5) % 200) + 1 for i in range(4)]], dtype=mx.int32)
+        c1 = _make_q4_compact_cache()
+        _ = model(ids_p, cache=c1)
+        out_full = model(ids_s, cache=c1)
+        mx.eval(out_full)
+        self.assertGreaterEqual(mon["sparse_calls"], 1)
+        self.assertGreaterEqual(mon["quantized_calls"], 1)
+
+        # PrefixStateCache round-trip for QuantizedKVCache + CompactQSAIndexerCache
+        with tempfile.TemporaryDirectory() as td:
+            psc = Qwen4PrefixStateCache(td, model_fingerprint="p1_test_fp", max_cache_gb=1.0)
+            try:
+                c_save = _make_q4_compact_cache()
+                _ = model(ids_p, cache=c_save)
+                mx.eval([c.state for c in c_save])
+                info_s = psc.save(ids_p[0].tolist(), c_save, gdn_dtype="fp32", async_write=False)
+
+                c_rest = _make_q4_compact_cache()
+                psc.restore(info_s["prefix_hash"], c_rest)
+                out_rest = model(ids_s, cache=c_rest)
+                mx.eval(out_rest)
+                self.assertLess(
+                    float(mx.max(mx.abs(out_full - out_rest)).item()), 1e-4
+                )
+            finally:
+                psc.close()
+
+        uninstall_qsa_monitor(model)
+        uninstall_quantized_qsa(model)
+        uninstall_compact_qsa_indexer(model)
+
+        # 3. Verify MTP Q3 re-quantization shrinks expert storage cleanly
+        raw = _build_synthetic_raw_mtp_31_keys(model.args.text, seed=42)
+        with tempfile.TemporaryDirectory() as td_m:
+            mtp_dir = Path(td_m)
+            fetch_and_quantize_qwen4_mtp(
+                mtp_dir, fetch_fn=lambda _r: (raw, {"repo": _r}), log=lambda _m: None
+            )
+            mtp_q4 = Qwen4MTPHead(model.args.text, mtp_dir / "mtp_q4.safetensors")
+            mtp_q3 = Qwen4MTPHead(
+                model.args.text,
+                mtp_dir / "mtp_q4.safetensors",
+                expert_bits=3,
+                expert_group_size=64,
+            )
+            sw4 = mtp_q4.layers[0].mlp.switch_mlp
+            sw3 = mtp_q3.layers[0].mlp.switch_mlp
+            self.assertEqual(int(sw3.gate_proj.bits), 3)
+            self.assertLess(int(sw3.gate_proj.weight.nbytes), int(sw4.gate_proj.weight.nbytes))
 
 
 class TestPrefillSpeedups(unittest.TestCase):

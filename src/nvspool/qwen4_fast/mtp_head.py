@@ -158,6 +158,8 @@ class Qwen4MTPHead(nn.Module):
         hidden_norm_group_size: Optional[int | str] = "hidden",
         pre_fc_norm_offset: float = 0.0,
         weights: Optional[dict[str, mx.array]] = None,
+        expert_bits: Optional[int] = None,
+        expert_group_size: int = 128,
     ) -> None:
         super().__init__()
         q4 = _require_qwen4_exp()
@@ -243,8 +245,43 @@ class Qwen4MTPHead(nn.Module):
                 pre_fc_norm_offset=float(pre_fc_norm_offset),
             )
 
+        if expert_bits is not None and int(expert_bits) in (2, 3):
+            self._requantize_experts(bits=int(expert_bits), group_size=int(expert_group_size))
+
         self.eval()
         mx.eval(self.parameters())
+
+    def _requantize_experts(self, *, bits: int, group_size: int = 128) -> None:
+        """Re-quantize MTP drafter's 256 routed experts to lower bits (lossless: trunk verifies)."""
+        sw = getattr(getattr(self.layers[0], "mlp", None), "switch_mlp", None)
+        if sw is None:
+            return
+        for pname in ("gate_proj", "up_proj", "down_proj"):
+            proj = getattr(sw, pname, None)
+            if proj is None or not hasattr(proj, "weight"):
+                continue
+            if hasattr(proj, "scales") and hasattr(proj, "bits"):
+                w_bf16 = mx.dequantize(
+                    proj.weight,
+                    proj.scales,
+                    getattr(proj, "biases", None),
+                    group_size=int(proj.group_size),
+                    bits=int(proj.bits),
+                    mode=str(getattr(proj, "mode", "affine")),
+                )
+            else:
+                w_bf16 = proj.weight
+            q = mx.quantize(w_bf16, group_size=int(group_size), bits=int(bits), mode="affine")
+            proj.weight = q[0]
+            proj.scales = q[1]
+            if len(q) > 2:
+                proj.biases = q[2]
+            proj.bits = int(bits)
+            proj.group_size = int(group_size)
+            proj.mode = "affine"
+            mx.eval(proj.weight, proj.scales, *( [proj.biases] if len(q) > 2 else [] ))
+            del w_bf16
+        mx.clear_cache()
 
     @classmethod
     def from_safetensors(
@@ -294,10 +331,30 @@ class Qwen4MTPHead(nn.Module):
             ).astype(box.hidden_weight.dtype)
         mx.eval(self.pre_fc_norm_embedding.weight, self.pre_fc_norm_hidden.weight)
 
-    def make_cache(self) -> Any:
-        """Create the native ``bf16`` QSA ``CacheList(KVCache(), KVCache())`` for ``mtp.layers[0]``."""
+    def make_cache(
+        self,
+        *,
+        kv_bits: Optional[int] = None,
+        kv_group_size: int = 64,
+        compact_indexer: bool = False,
+    ) -> Any:
+        """Create QSA ``CacheList(kv_cache, idx_cache)`` for ``mtp.layers[0]``."""
         q4 = _require_qwen4_exp()
-        return q4["CacheList"](q4["KVCache"](), q4["KVCache"]())
+        if kv_bits is not None:
+            from mlx_lm.models.cache import QuantizedKVCache
+
+            kv_c: Any = QuantizedKVCache(group_size=int(kv_group_size), bits=int(kv_bits))
+        else:
+            kv_c = q4["KVCache"]()
+        if compact_indexer:
+            from nvspool.qwen4_fast.qsa_compact import CompactQSAIndexerCache
+
+            idx_c: Any = CompactQSAIndexerCache(
+                compress_ratio=int(getattr(self.text_args, "indexer_compress_ratio", 4))
+            )
+        else:
+            idx_c = q4["KVCache"]()
+        return q4["CacheList"](kv_c, idx_c)
 
     def step(
         self,

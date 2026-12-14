@@ -46,6 +46,14 @@ from nvspool.qwen4_fast.prefix_cache import (
     compute_model_fingerprint,
     compute_prefix_hash,
 )
+from nvspool.qwen4_fast.qsa_compact import (
+    CompactQSAIndexerCache,
+    indexed_attention_q4,
+    install_compact_qsa_indexer,
+    install_quantized_qsa,
+    uninstall_compact_qsa_indexer,
+    uninstall_quantized_qsa,
+)
 from nvspool.qwen4_fast.replay_ssm import Qwen4ReplaySSM
 from nvspool.qwen4_fast.resident_bypass import (
     bypass_stats,
@@ -64,6 +72,7 @@ from nvspool.qwen4_fast.runtime import (
 
 __all__ = [
     "ALL_PRESET_CHOICES",
+    "CompactQSAIndexerCache",
     "DEFAULT_PRESET",
     "PRESETS",
     "PRESET_ALIASES",
@@ -86,8 +95,11 @@ __all__ = [
     "fetch_raw_mtp_tensors",
     "forward_with_residual",
     "fuse_qwen4_gdn_in_proj",
+    "indexed_attention_q4",
     "install_blocked_qsdpa",
+    "install_compact_qsa_indexer",
     "install_qsa_monitor",
+    "install_quantized_qsa",
     "install_resident_bypass",
     "install_tiled_qsa_indexer",
     "lock_qwen4_mtp_convention",
@@ -99,7 +111,9 @@ __all__ = [
     "sanitize_and_quantize_mtp",
     "top_p_probs",
     "uninstall_blocked_qsdpa",
+    "uninstall_compact_qsa_indexer",
     "uninstall_qsa_monitor",
+    "uninstall_quantized_qsa",
     "uninstall_resident_bypass",
     "uninstall_tiled_qsa_indexer",
 ]

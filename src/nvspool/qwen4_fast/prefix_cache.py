@@ -653,9 +653,40 @@ class Qwen4PrefixStateCache:
         ) -> None:
             nonlocal kv_bits_seen, kv_group_size_seen
             kv_off = int(getattr(c_obj, "offset", 0))
-            if kv_off <= 0 or getattr(c_obj, "keys", None) is None:
+            if kv_off <= 0:
                 return
             prefix = f"qsa.{layer_idx}.{sub_idx}" if sub_idx is not None else f"kv.{layer_idx}"
+            if hasattr(c_obj, "block_keys") and hasattr(c_obj, "compress_ratio"):
+                cr = int(c_obj.compress_ratio)
+                tc = int(getattr(c_obj, "tail_cap", 32))
+                nb = kv_off // cr
+                bk = c_obj.block_keys
+                rt = c_obj.raw_tail
+                if bk is not None and nb > 0:
+                    extra = {
+                        "kind": "cachelist_compact_indexer",
+                        "layer": layer_idx,
+                        "sub_idx": sub_idx,
+                        "role": "block_keys",
+                        "kv_offset": kv_off,
+                        "compress_ratio": cr,
+                        "tail_cap": tc,
+                    }
+                    _plan_tensor(f"{prefix}.block_keys", bk, kv_slice_len=nb, extra=extra)
+                if rt is not None and int(rt.shape[2]) > 0:
+                    extra = {
+                        "kind": "cachelist_compact_indexer",
+                        "layer": layer_idx,
+                        "sub_idx": sub_idx,
+                        "role": "raw_tail",
+                        "kv_offset": kv_off,
+                        "compress_ratio": cr,
+                        "tail_cap": tc,
+                    }
+                    _plan_tensor(f"{prefix}.raw_tail", rt, extra=extra)
+                return
+            if getattr(c_obj, "keys", None) is None:
+                return
             if hasattr(c_obj, "bits"):
                 kv_bits_seen = int(c_obj.bits)
                 kv_group_size_seen = int(c_obj.group_size)
@@ -840,6 +871,7 @@ class Qwen4PrefixStateCache:
         cachelist_dense_parts: dict[tuple[int, int], dict[str, Any]] = {}
         cachelist_quant_parts: dict[tuple[int, int, str], dict[int, mx.array]] = {}
         cachelist_quant_meta: dict[tuple[int, int], tuple[int, int, int]] = {}
+        cachelist_compact_parts: dict[tuple[int, int], dict[str, Any]] = {}
         kv_dense_parts: dict[int, dict[str, Any]] = {}
         kv_quant_parts: dict[tuple[int, str], dict[int, mx.array]] = {}
         kv_quant_meta: dict[int, tuple[int, int, int]] = {}
@@ -880,6 +912,19 @@ class Qwen4PrefixStateCache:
                     int(entry["bits"]),
                     int(entry["group_size"]),
                 )
+            elif kind == "cachelist_compact_indexer":
+                layer_i = int(entry["layer"])
+                sub_i = int(entry["sub_idx"])
+                role = str(entry["role"])
+                d = cachelist_compact_parts.setdefault(
+                    (layer_i, sub_i),
+                    {
+                        "kv_offset": int(entry["kv_offset"]),
+                        "compress_ratio": int(entry.get("compress_ratio", 4)),
+                        "tail_cap": int(entry.get("tail_cap", 32)),
+                    },
+                )
+                d[role] = arr
             elif kind == "kv_dense":
                 layer_i = int(entry["layer"])
                 role = str(entry["role"])
@@ -911,6 +956,16 @@ class Qwen4PrefixStateCache:
             sub_c.offset = kv_off
             sub_c.bits = bits
             sub_c.group_size = gs
+
+        for (layer_i, sub_i), d in cachelist_compact_parts.items():
+            sub_c = template_cache[layer_i].caches[sub_i]
+            sub_c.block_keys = d.get("block_keys")
+            sub_c.raw_tail = d.get("raw_tail")
+            sub_c.offset = int(d["kv_offset"])
+            if hasattr(sub_c, "compress_ratio"):
+                sub_c.compress_ratio = int(d["compress_ratio"])
+            if hasattr(sub_c, "tail_cap"):
+                sub_c.tail_cap = int(d["tail_cap"])
 
         for layer_i, d in kv_dense_parts.items():
             c = template_cache[layer_i]

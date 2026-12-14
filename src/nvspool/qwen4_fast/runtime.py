@@ -49,6 +49,8 @@ _TURBO_SPEC: dict[str, Any] = {
         "blocked_qsdpa_mb": 256.0,
         "enable_tiled_qsa_indexer": False,
         "qsa_indexer_q_tile": 128,
+        "enable_compact_qsa_indexer": True,
+        "enable_quantized_qsa": True,
         "prefill_chunk": 512,
         "enable_mtp": True,
         "mtp_draft_depth": 5,
@@ -59,7 +61,8 @@ _TURBO_SPEC: dict[str, Any] = {
         "mtp_pre_fc_norm_offset": 0.0,
         "mtp_async_rollback": True,
         "use_layermajor_resident_prefill": True,
-        "kv_bits": None,
+        "kv_bits": 4,
+        "kv_group_size": 64,
         "enforce_qsa_active": True,
     },
 }
@@ -81,11 +84,14 @@ PRESETS: dict[str, dict[str, Any]] = {
             "blocked_qsdpa_mb": 256.0,
             "enable_tiled_qsa_indexer": False,
             "qsa_indexer_q_tile": 128,
+            "enable_compact_qsa_indexer": True,
+            "enable_quantized_qsa": True,
             "prefill_chunk": 512,
             "enable_mtp": False,
             "enable_svip": False,
             "enable_fr_spec": False,
-            "kv_bits": None,
+            "kv_bits": 4,
+            "kv_group_size": 64,
             "enforce_qsa_active": True,
         },
     },
@@ -103,12 +109,15 @@ PRESETS: dict[str, dict[str, Any]] = {
             "blocked_qsdpa_mb": 256.0,
             "enable_tiled_qsa_indexer": False,
             "qsa_indexer_q_tile": 128,
+            "enable_compact_qsa_indexer": True,
+            "enable_quantized_qsa": True,
             "prefill_chunk": 512,
             "enable_mtp": False,
             "enable_svip": False,
             "enable_fr_spec": False,
             "use_layermajor_resident_prefill": True,
-            "kv_bits": None,
+            "kv_bits": 4,
+            "kv_group_size": 64,
             "enforce_qsa_active": True,
         },
     },
@@ -181,15 +190,20 @@ class Qwen4FastRuntime(Runtime):
         blocked_qsdpa_max_in_flight: int = 2,
         enable_tiled_qsa_indexer: bool = False,
         qsa_indexer_q_tile: int = 128,
+        enable_compact_qsa_indexer: bool = False,
+        enable_quantized_qsa: bool = False,
         prefill_chunk: int = 512,
         prefix_cache_dir: str | Path | None = None,
         prefix_max_cache_gb: float = 16.0,
         kv_bits: int | None = None,
+        kv_group_size: int = 64,
         enforce_qsa_active: bool = True,
         device: str | None = None,
         # Native MTP & cap=256 prefill toggles (validated defaults: Fixed D=5, SVIP OFF, FR-Spec OFF)
         enable_mtp: bool = False,
         mtp_weights_path: str | Path | None = None,
+        mtp_expert_bits: int | None = None,
+        mtp_expert_group_size: int = 128,
         mtp_draft_depth: int = 5,
         mtp_max_draft_depth: int = 5,
         enable_svip: bool = False,
@@ -204,10 +218,12 @@ class Qwen4FastRuntime(Runtime):
         layermajor_resident_min_len: int = 512,
     ) -> None:
         if enforce_qsa_active and kv_bits is not None:
-            raise ValueError(
-                f"kv_bits={kv_bits!r} disables native bf16 QSA sparse attention in qwen4_exp. "
-                "Pass kv_bits=None (or explicitly set enforce_qsa_active=False)."
-            )
+            if not (enable_quantized_qsa and int(kv_bits) == 4):
+                raise ValueError(
+                    f"kv_bits={kv_bits!r} disables native bf16 QSA sparse attention in qwen4_exp. "
+                    "Pass kv_bits=None, set enable_quantized_qsa=True with kv_bits=4, "
+                    "or explicitly set enforce_qsa_active=False."
+                )
 
         man_preview = json.loads((Path(packed) / "manifest.json").read_text(encoding="utf-8"))
         n_experts = int(man_preview["experts"])
@@ -223,7 +239,8 @@ class Qwen4FastRuntime(Runtime):
         if device == "cpu":
             mx.set_default_device(mx.cpu)
 
-        self.kv_bits = kv_bits
+        self.kv_bits = None if kv_bits is None else int(kv_bits)
+        self.kv_group_size = int(kv_group_size)
         self.enforce_qsa_active = bool(enforce_qsa_active)
         self.enable_gdn_fusion = bool(enable_gdn_fusion)
         self.gdn_compile_elementwise = bool(gdn_compile_elementwise)
@@ -238,6 +255,8 @@ class Qwen4FastRuntime(Runtime):
         self.blocked_qsdpa_max_in_flight = int(blocked_qsdpa_max_in_flight)
         self.enable_tiled_qsa_indexer = bool(enable_tiled_qsa_indexer)
         self.qsa_indexer_q_tile = max(16, int(qsa_indexer_q_tile))
+        self.enable_compact_qsa_indexer = bool(enable_compact_qsa_indexer)
+        self.enable_quantized_qsa = bool(enable_quantized_qsa)
         self.prefill_chunk = max(1, int(prefill_chunk))
 
         self.enable_mtp = bool(enable_mtp)
@@ -246,6 +265,8 @@ class Qwen4FastRuntime(Runtime):
             if mtp_weights_path is not None
             else (Path(packed) / "mtp_q4.safetensors")
         )
+        self.mtp_expert_bits = None if mtp_expert_bits is None else int(mtp_expert_bits)
+        self.mtp_expert_group_size = int(mtp_expert_group_size)
         self.mtp_draft_depth = int(mtp_draft_depth)
         self.mtp_max_draft_depth = max(int(mtp_max_draft_depth), int(mtp_draft_depth))
         self.enable_svip = bool(enable_svip)
@@ -268,6 +289,8 @@ class Qwen4FastRuntime(Runtime):
         self.resident_bypass_info: dict[str, Any] = {}
         self.qsa_monitor: dict[str, Any] = {}
         self.tiled_qsa_indexer_info: dict[str, Any] = {}
+        self.compact_qsa_indexer_info: dict[str, Any] = {}
+        self.quantized_qsa_info: dict[str, Any] = {}
         self._blocked_qsdpa_installed = False
         self._closed = False
 
@@ -315,10 +338,20 @@ class Qwen4FastRuntime(Runtime):
             )
             self._blocked_qsdpa_installed = True
 
+        if self.enable_quantized_qsa:
+            from nvspool.qwen4_fast.qsa_compact import install_quantized_qsa
+
+            self.quantized_qsa_info = install_quantized_qsa(self.model)
+
         if self.enforce_qsa_active:
             from nvspool.qwen4_fast.blocked_qsdpa import install_qsa_monitor
 
             self.qsa_monitor = install_qsa_monitor(self.model)
+
+        if self.enable_compact_qsa_indexer:
+            from nvspool.qwen4_fast.qsa_compact import install_compact_qsa_indexer
+
+            self.compact_qsa_indexer_info = install_compact_qsa_indexer(self.model)
 
         if self.enable_tiled_qsa_indexer:
             from nvspool.qwen4_fast.blocked_qsdpa import install_tiled_qsa_indexer
@@ -348,7 +381,21 @@ class Qwen4FastRuntime(Runtime):
                 self.mtp_weights_path,
                 hidden_norm_group_size=self.mtp_hidden_norm_group_size,
                 pre_fc_norm_offset=self.mtp_pre_fc_norm_offset,
+                expert_bits=self.mtp_expert_bits,
+                expert_group_size=self.mtp_expert_group_size,
             )
+            if self.enable_quantized_qsa:
+                from nvspool.qwen4_fast.qsa_compact import install_quantized_qsa
+
+                self.quantized_qsa_info = install_quantized_qsa(
+                    self.mtp, counters=self.quantized_qsa_info or None
+                )
+            if self.enable_compact_qsa_indexer:
+                from nvspool.qwen4_fast.qsa_compact import install_compact_qsa_indexer
+
+                self.compact_qsa_indexer_info = install_compact_qsa_indexer(
+                    self.mtp, counters=self.compact_qsa_indexer_info or None
+                )
             if self.enable_tiled_qsa_indexer:
                 from nvspool.qwen4_fast.blocked_qsdpa import install_tiled_qsa_indexer
 
@@ -406,12 +453,38 @@ class Qwen4FastRuntime(Runtime):
         else:
             super().begin_token(pos)
 
+    def _preload_all(self) -> None:
+        """Override ``Runtime._preload_all`` to clear Metal cache every 4 layers (cuts load drift)."""
+        if any(self.cap_for(layer) != self.man["experts"] for layer in self.pooled):
+            raise ValueError("preload is for cap = expert count at every layer")
+        ids = list(range(self.man["experts"]))
+        for idx_i, (layer, pooled) in enumerate(self.pooled.items()):
+            fetched = self.store.fetch(layer, ids)
+            if self.path == "C":
+                stacked = {k: mx.stack([fetched[e][k] for e in ids]) for k in fetched[0]}
+                mx.eval(list(stacked.values()))
+                del fetched
+                pooled.load_stacked(stacked)
+            else:
+                pooled.add(fetched)
+            for e in ids:
+                self.policy.layer(layer).resident[e] = None
+            if (idx_i + 1) % 4 == 0:
+                mx.clear_cache()
+        mx.clear_cache()
+
     @property
     def model_fingerprint(self) -> str:
-        """Deterministic fingerprint over packed store manifest (checksums/source) and config."""
+        """Deterministic fingerprint over packed store manifest, config, and KV/indexer cache layout."""
         from nvspool.qwen4_fast.prefix_cache import compute_model_fingerprint
 
-        return compute_model_fingerprint(self.root)
+        base = compute_model_fingerprint(self.root)
+        kb = getattr(self, "kv_bits", None)
+        comp = bool(getattr(self, "enable_compact_qsa_indexer", False))
+        if kb is None and not comp:
+            return base
+        tag = f"{base}:kv={kb}:gs={getattr(self, 'kv_group_size', 64)}:cidx={int(comp)}"
+        return hashlib.sha256(tag.encode("utf-8")).hexdigest()[:32]
 
     def _build(self):
         """Override ``Runtime._build`` to strip ``embed_tokens`` before ``load_weights`` when disk-backed."""
@@ -521,12 +594,37 @@ class Qwen4FastRuntime(Runtime):
         return model, config
 
     def make_cache(self) -> list[Any]:
-        return self.model.make_cache()
+        caches = self.model.make_cache()
+        kb = getattr(self, "kv_bits", None)
+        comp = bool(getattr(self, "enable_compact_qsa_indexer", False))
+        if kb is None and not comp:
+            return caches
+
+        from mlx_lm.models.cache import CacheList, QuantizedKVCache
+        from nvspool.qwen4_fast.qsa_compact import CompactQSAIndexerCache
+
+        text_args = getattr(getattr(self.model, "args", None), "text", getattr(self.model, "args", None))
+        cr = int(getattr(text_args, "indexer_compress_ratio", 4))
+        gs = int(getattr(self, "kv_group_size", 64))
+
+        out: list[Any] = []
+        for c in caches:
+            if hasattr(c, "caches") and len(c.caches) == 2:
+                kv_c = QuantizedKVCache(group_size=gs, bits=int(kb)) if kb is not None else c.caches[0]
+                idx_c = CompactQSAIndexerCache(compress_ratio=cr) if comp else c.caches[1]
+                out.append(CacheList(kv_c, idx_c))
+            else:
+                out.append(c)
+        return out
 
     def make_mtp_cache(self) -> Any:
         if self.mtp is None:
             raise RuntimeError("make_mtp_cache() called when enable_mtp=False")
-        return self.mtp.make_cache()
+        return self.mtp.make_cache(
+            kv_bits=getattr(self, "kv_bits", None),
+            kv_group_size=int(getattr(self, "kv_group_size", 64)),
+            compact_indexer=bool(getattr(self, "enable_compact_qsa_indexer", False)),
+        )
 
     def _embed_module(self) -> Any:
         for cand_parent in ("model", "model.language_model", "language_model.model"):
@@ -1236,6 +1334,24 @@ class Qwen4FastRuntime(Runtime):
                 uninstall_tiled_qsa_indexer(self.model)
                 if getattr(self, "mtp", None) is not None:
                     uninstall_tiled_qsa_indexer(self.mtp)
+            except Exception:
+                pass
+        if getattr(self, "enable_compact_qsa_indexer", False):
+            try:
+                from nvspool.qwen4_fast.qsa_compact import uninstall_compact_qsa_indexer
+
+                uninstall_compact_qsa_indexer(self.model)
+                if getattr(self, "mtp", None) is not None:
+                    uninstall_compact_qsa_indexer(self.mtp)
+            except Exception:
+                pass
+        if getattr(self, "enable_quantized_qsa", False):
+            try:
+                from nvspool.qwen4_fast.qsa_compact import uninstall_quantized_qsa
+
+                uninstall_quantized_qsa(self.model)
+                if getattr(self, "mtp", None) is not None:
+                    uninstall_quantized_qsa(self.mtp)
             except Exception:
                 pass
         if getattr(self, "_blocked_qsdpa_installed", False):
