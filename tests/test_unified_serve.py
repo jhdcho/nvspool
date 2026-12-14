@@ -551,6 +551,35 @@ class TestUnifiedServe(unittest.TestCase):
         self.assertIn("65826 reused", rendered)
         self.assertIn("64.6 tok/s", rendered)
 
+    def test_prefix_cache_chunked_pread_avoids_oversized_reads(self) -> None:
+        import os
+        import numpy as np
+        from nvspool.dense.prefix_state_cache import _pread_chunked as dense_pread
+        from nvspool.qwen4_fast.prefix_cache import _pread_chunked as q4_pread
+
+        payload = os.urandom(98304)  # 6 x 16 KiB pages
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "state.bin"
+            p.write_bytes(payload)
+            for fn in (dense_pread, q4_pread):
+                calls: list[int] = []
+                real_preadv = os.preadv
+
+                def _spy(fd: int, buffers: Any, off: int) -> int:
+                    calls.append(sum(len(b) for b in buffers))
+                    return real_preadv(fd, buffers, off)
+
+                buf = np.empty(len(payload), dtype=np.uint8)
+                fd = os.open(str(p), os.O_RDONLY)
+                try:
+                    with mock.patch("os.preadv", side_effect=_spy):
+                        n = fn(fd, buf, 0, chunk_bytes=32768)
+                finally:
+                    os.close(fd)
+                self.assertEqual(n, len(payload))
+                self.assertEqual(buf.tobytes(), payload)
+                self.assertEqual(calls, [32768, 32768, 32768])
+
 
 if __name__ == "__main__":
     unittest.main()
