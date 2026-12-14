@@ -544,6 +544,7 @@ def install_tiled_qsa_indexer(
     max_in_flight: int = DEFAULT_MAX_IN_FLIGHT,
     key_step: int = DEFAULT_QSA_INDEXER_KEY_STEP,
     min_blocks: int = DEFAULT_QSA_INDEXER_MIN_BLOCKS,
+    counters: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Attach query-row tiled ``QSAIndexer`` subclasses to all QSA attention layers."""
     q_tile_i = max(16, int(q_tile))
@@ -551,15 +552,16 @@ def install_tiled_qsa_indexer(
     key_step_i = max(512, int(key_step))
     min_blocks_i = max(0, int(min_blocks))
 
-    counters: dict[str, Any] = {
-        "installed": True,
-        "layers": 0,
-        "q_tile": q_tile_i,
-        "max_in_flight": mif_i,
-        "tiled_calls": 0,
-        "passthrough_calls": 0,
-        "tiles": 0,
-    }
+    if counters is None:
+        counters = {
+            "installed": True,
+            "layers": 0,
+            "q_tile": q_tile_i,
+            "max_in_flight": mif_i,
+            "tiled_calls": 0,
+            "passthrough_calls": 0,
+            "tiles": 0,
+        }
     attn_modules = _iter_qsa_attention_modules(model)
     n_layers = 0
     for layer_idx, attn in attn_modules:
@@ -591,7 +593,7 @@ def install_tiled_qsa_indexer(
         )
         indexer.__class__ = tiled_cls
 
-    counters["layers"] = n_layers
+    counters["layers"] = int(counters.get("layers", 0)) + n_layers
     return counters
 
 

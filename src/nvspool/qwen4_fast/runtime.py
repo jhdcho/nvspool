@@ -47,7 +47,7 @@ _TURBO_SPEC: dict[str, Any] = {
         "enable_disk_embed": True,
         "enable_blocked_qsdpa": True,
         "blocked_qsdpa_mb": 256.0,
-        "enable_tiled_qsa_indexer": True,
+        "enable_tiled_qsa_indexer": False,
         "qsa_indexer_q_tile": 128,
         "prefill_chunk": 1024,
         "enable_mtp": True,
@@ -79,7 +79,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "enable_disk_embed": True,
             "enable_blocked_qsdpa": True,
             "blocked_qsdpa_mb": 256.0,
-            "enable_tiled_qsa_indexer": True,
+            "enable_tiled_qsa_indexer": False,
             "qsa_indexer_q_tile": 128,
             "prefill_chunk": 512,
             "enable_mtp": False,
@@ -101,7 +101,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "enable_disk_embed": True,
             "enable_blocked_qsdpa": True,
             "blocked_qsdpa_mb": 256.0,
-            "enable_tiled_qsa_indexer": True,
+            "enable_tiled_qsa_indexer": False,
             "qsa_indexer_q_tile": 128,
             "prefill_chunk": 1024,
             "enable_mtp": False,
@@ -349,6 +349,15 @@ class Qwen4FastRuntime(Runtime):
                 hidden_norm_group_size=self.mtp_hidden_norm_group_size,
                 pre_fc_norm_offset=self.mtp_pre_fc_norm_offset,
             )
+            if self.enable_tiled_qsa_indexer:
+                from nvspool.qwen4_fast.blocked_qsdpa import install_tiled_qsa_indexer
+
+                self.tiled_qsa_indexer_info = install_tiled_qsa_indexer(
+                    self.mtp,
+                    q_tile=self.qsa_indexer_q_tile,
+                    max_in_flight=self.blocked_qsdpa_max_in_flight,
+                    counters=self.tiled_qsa_indexer_info or None,
+                )
             self.replay_ssm = Qwen4ReplaySSM.install(self.model)
 
         if self.enable_fr_spec:
@@ -1225,6 +1234,8 @@ class Qwen4FastRuntime(Runtime):
                 from nvspool.qwen4_fast.blocked_qsdpa import uninstall_tiled_qsa_indexer
 
                 uninstall_tiled_qsa_indexer(self.model)
+                if getattr(self, "mtp", None) is not None:
+                    uninstall_tiled_qsa_indexer(self.mtp)
             except Exception:
                 pass
         if getattr(self, "_blocked_qsdpa_installed", False):
