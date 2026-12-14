@@ -898,6 +898,7 @@ class Qwen4WebEngine:
         self.requests += 1
         turn_stats = {
             "model": f"{self.p.name}:{self.strategy}",
+            "prompt_tokens": len(prompt_ids),
             "prefill_tok_s": round(prefill_tok_s, 1),
             "decode_tok_s": round(dec_tok_s, 1),
             "prefilled_tokens": len(suffix_ids),
@@ -905,6 +906,9 @@ class Qwen4WebEngine:
             "completion_tokens": len(generated),
             "prefill_seconds": round(prefill_s + restore_s, 3),
             "restore_seconds": round(restore_s, 3),
+            "mb_per_reply_token": 0.0,
+            "waiting_layers_per_token": 0.0,
+            "finish_reason": finish_reason,
             "temperature": round(eff_temp, 3),
             "top_p": round(eff_top_p, 3),
             "mtp_mean_al": round(mtp_accepted_total / max(mtp_cycles, 1), 2) if mtp_cycles else 1.0,

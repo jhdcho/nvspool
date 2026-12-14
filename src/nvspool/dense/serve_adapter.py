@@ -650,12 +650,16 @@ class DenseServeEngine:
         self.requests += 1
         turn_stats = {
             "model": f"{self.p.name}:{self.strategy}",
+            "prompt_tokens": len(prompt_ids),
             "prefill_tok_s": round(prefill_tok_s, 1),
             "decode_tok_s": round(dec_tok_s, 1),
             "prefilled_tokens": len(suffix_ids),
             "reused_tokens": reused_tokens,
             "completion_tokens": len(generated),
             "prefill_seconds": round(prefill_s, 3),
+            "mb_per_reply_token": 0.0,
+            "waiting_layers_per_token": 0.0,
+            "finish_reason": finish_reason,
             "mtp_mean_al": round((mtp_accepted_draft + mtp_steps) / max(mtp_steps, 1), 2) if mtp_steps else 1.0,
         }
         self.last_request = turn_stats

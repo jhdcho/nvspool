@@ -243,9 +243,13 @@ class UnifiedMainThreadWorker:
 
     def _empty_status(self) -> dict[str, Any]:
         try:
-            fp_gb = round(float(sysmem.rusage()["phys_footprint"]) / 1e9, 2)
+            ru = sysmem.rusage()
+            fp_gb = round(float(ru["phys_footprint"]) / 1e9, 2)
+            peak_gb = round(float(ru["peak_phys_footprint"]) / 1e9, 2)
         except Exception:
             fp_gb = 0.0
+            peak_gb = 0.0
+        mx_gb = round(mx.get_active_memory() / 1e9, 2)
         return {
             "model": None,
             "strategy": None,
@@ -256,9 +260,11 @@ class UnifiedMainThreadWorker:
             "uptime_seconds": round(time.time() - self.started, 1),
             "requests": 0,
             "last_request": None,
-            "mlx_active_gb": round(mx.get_active_memory() / 1e9, 2),
+            "mx_active_gb": mx_gb,
+            "mlx_active_gb": mx_gb,
             "mlx_cache_gb": round(mx.get_cache_memory() / 1e9, 2),
             "phys_footprint_gb": fp_gb,
+            "peak_phys_footprint_gb": peak_gb,
         }
 
     def submit(self, job: Any) -> None:

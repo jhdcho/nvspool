@@ -515,6 +515,42 @@ class TestUnifiedServe(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_fr_spec(bad_path)
 
+    def test_format_stats_compat_for_unloaded_and_accelerated_engines(self) -> None:
+        from nvspool.chat import format_stats
+
+        worker = UnifiedMainThreadWorker(catalog={}, open_backend=lambda *a, **k: (None, "standard"))
+        unloaded_txt = format_stats(worker.status())
+        self.assertIn("none loaded", unloaded_txt)
+
+        # Verify nvspool ps / format_stats accepts dense & qwen4_fast turn_stats payloads
+        sample_status = {
+            "model": "qwen4-35b:turbo",
+            "cap": 256,
+            "path": "C+MTP",
+            "context": 131072,
+            "requests": 7,
+            "phys_footprint_gb": 24.8,
+            "peak_phys_footprint_gb": 28.7,
+            "mx_active_gb": 19.9,
+            "pool_experts": 256,
+            "last_request": {
+                "model": "qwen4-35b:turbo",
+                "prompt_tokens": 75725,
+                "prefilled_tokens": 9899,
+                "reused_tokens": 65826,
+                "completion_tokens": 2390,
+                "prefill_seconds": 25.2,
+                "decode_tok_s": 64.6,
+                "mb_per_reply_token": 0.0,
+                "waiting_layers_per_token": 0.0,
+                "finish_reason": "stop",
+            },
+        }
+        rendered = format_stats(sample_status)
+        self.assertIn("75725 prompt tokens", rendered)
+        self.assertIn("65826 reused", rendered)
+        self.assertIn("64.6 tok/s", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()
