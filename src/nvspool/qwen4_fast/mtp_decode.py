@@ -214,8 +214,15 @@ def forward_with_residual(
     cache: list[Any] | None = None,
     *,
     return_argmax_only: bool = False,
-) -> tuple[mx.array, mx.array]:
-    """Run ``qwen4_exp`` trunk once and return ``(logits_or_argmax, R_t)``."""
+    compute_logits: bool = True,
+    logits_last_only: bool = False,
+) -> tuple[Optional[mx.array], mx.array]:
+    """Run ``qwen4_exp`` trunk once and return ``(logits_or_argmax_or_None, R_t)``.
+
+    During multi-chunk prompt prefill, callers pass ``compute_logits=is_last_chunk`` and
+    ``logits_last_only=True`` to skip intermediate-chunk ``hyper_connection_mixer`` +
+    ``lm_head`` projections (saving ``[1, chunk, vocab]`` bandwidth and memory per chunk).
+    """
     create_attention_mask, create_ssm_mask = _get_mask_ops()
     inner = _resolve_inner_model(model)
     h = inner.embed_tokens(ids)
@@ -233,7 +240,11 @@ def forward_with_residual(
         h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids)
 
     r_t = h
-    y = inner.hyper_connection_mixer(r_t)
+    if not compute_logits:
+        return None, r_t
+
+    r_for_head = r_t[:, -1:, :] if logits_last_only else r_t
+    y = inner.hyper_connection_mixer(r_for_head)
 
     lm_head, is_tied = _resolve_lm_head(model, inner)
     if is_tied:
@@ -377,6 +388,7 @@ def qwen4_mtp_prefill_with_sync(
         end = min(pos + step, n)
         sl = ids_list[pos:end]
         sl_len = len(sl)
+        is_last_chunk = end >= n
         abs_pos = int(pos0) + pos
         ids_mx = mx.array([sl], dtype=mx.int32)
 
@@ -388,8 +400,14 @@ def qwen4_mtp_prefill_with_sync(
                 ids_mx,
                 cache,
                 return_argmax_only=(not return_logits),
+                compute_logits=is_last_chunk,
+                logits_last_only=True,
             )
-            mx.eval(out_chunk, r_chunk)
+            cache_states = [c.state for c in cache if hasattr(c, "state")]
+            if out_chunk is not None:
+                mx.eval(out_chunk, r_chunk, cache_states)
+            else:
+                mx.eval(r_chunk, cache_states)
         finally:
             if end_chunk_fn is not None:
                 end_chunk_fn(abs_pos, sl_len)
@@ -412,7 +430,8 @@ def qwen4_mtp_prefill_with_sync(
                 mx.eval(r_m, y_m)
 
         carry_r = r_chunk[:, -1:, :]
-        last_out = out_chunk
+        if out_chunk is not None:
+            last_out = out_chunk
         pos = end
 
     assert carry_r is not None and last_out is not None

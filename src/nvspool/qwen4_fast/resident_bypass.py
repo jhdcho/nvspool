@@ -19,6 +19,80 @@ import mlx.core as mx
 
 _BYPASS_CLASSES: dict[type, type] = {}
 _STATE_ATTR = "_qwen4_resident_bypass_state"
+_SORT_MIN_INDICES = 64
+
+
+def _gather_sort(x: mx.array, indices: mx.array) -> tuple[mx.array, mx.array, mx.array]:
+    """Sort flattened token-expert assignments by slot ID for coalesced ``gather_qmm``."""
+    *_, k = indices.shape
+    flat = indices.flatten()
+    order = mx.argsort(flat)
+    inv_order = mx.argsort(order)
+    return x.flatten(0, -3)[order // k], flat[order], inv_order
+
+
+def _scatter_unsort(x: mx.array, inv_order: mx.array, shape: tuple[int, ...]) -> mx.array:
+    """Restore original token-expert layout after sorted ``gather_qmm``."""
+    return mx.unflatten(x[inv_order], 0, shape)
+
+
+def _gather_resident(
+    pooled: Any,
+    x: mx.array,
+    stacked: Any,
+    idx: mx.array,
+    stats: Optional[dict[str, Any]] = None,
+) -> mx.array:
+    """Execute Path-C ``gather_qmm`` over resident slots, sorting by slot ID on prefill chunks.
+
+    Mirrors ``mlx_lm.layers.moe.SwitchGLU``: decode steps (``idx.size < 64``, e.g. ``S=1..6``
+    at ``top_k=8``) stay on the unsorted fast path with zero sort overhead, while prefill
+    chunks (``idx.size >= 64``) sort by slot ID and dispatch ``mx.gather_qmm(...,
+    sorted_indices=True)`` so Metal executes tiled per-expert GEMMs with coalesced cache hits.
+    """
+    if idx.size < _SORT_MIN_INDICES or not isinstance(stacked, dict):
+        return pooled._gather(x, stacked, idx)
+
+    idx_sg = mx.stop_gradient(idx)
+    orig_shape = idx_sg.shape
+    x_exp = mx.expand_dims(x, (-2, -3))
+    x_sorted, sorted_idx, inv_order = _gather_sort(x_exp, idx_sg)
+
+    group_size = pooled.group_size
+    bits = pooled.bits
+    mode = pooled.mode
+
+    def proj(h: mx.array, name: str) -> mx.array:
+        kwargs: dict[str, Any] = {
+            "rhs_indices": sorted_idx,
+            "transpose": True,
+            "group_size": group_size,
+            "bits": bits,
+            "mode": mode,
+            "sorted_indices": True,
+        }
+        gs = stacked.get(f"{name}.global_scale")
+        if gs is not None:
+            kwargs["global_scale"] = gs
+        return mx.gather_qmm(
+            h,
+            stacked[f"{name}.weight"],
+            stacked[f"{name}.scales"],
+            stacked.get(f"{name}.biases"),
+            **kwargs,
+        )
+
+    if pooled.fused:
+        gu = proj(x_sorted, "gate_up_proj")
+        y = proj(pooled.activation(gu[..., 0::2], gu[..., 1::2]), "down_proj")
+    else:
+        up = proj(x_sorted, "up_proj")
+        gate = proj(x_sorted, "gate_proj")
+        y = proj(pooled.activation(up, gate), "down_proj")
+
+    if stats is not None:
+        stats["sorted_calls"] += 1
+    return _scatter_unsort(y, inv_order, orig_shape).squeeze(-2)
 
 
 def _bypass_block_call(self: Any, x: mx.array) -> mx.array:
@@ -39,7 +113,7 @@ def _bypass_block_call(self: Any, x: mx.array) -> mx.array:
 
     w = adapter.weights(self, gates, inds)
     slot_inds = inds.astype(mx.uint32) if slot_map is None else slot_map[inds]
-    y = pooled._gather(x, pooled._bank.slots, slot_inds)
+    y = _gather_resident(pooled, x, pooled._bank.slots, slot_inds, stats)
     out = adapter.combine(self, x, y, w)
 
     stats["calls"] += 1
@@ -156,6 +230,7 @@ def install_resident_bypass(
         "identity_slot_layers": identity_layers,
         "resident_top_k": k_override,
         "calls": 0,
+        "sorted_calls": 0,
         "host_syncs_avoided": 0,
     }
     saved_classes: list[tuple[Any, type]] = []
@@ -195,6 +270,7 @@ def bypass_stats(runtime: Any) -> dict[str, Any]:
             "identity_slot_layers": 0,
             "resident_top_k": None,
             "calls": 0,
+            "sorted_calls": 0,
             "host_syncs_avoided": 0,
         }
     return dict(rec["stats"])
