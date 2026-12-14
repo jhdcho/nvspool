@@ -4,8 +4,8 @@
 
 [project]
 name = "nvspool"
-version = "0.1.1"
-description = "NVMe-spooled MoE inference for Apple Silicon — run 26B–56B language models in 6–10 GB RAM."
+version = "0.2.0"
+description = "NVMe-spooled MoE and lossless 4-bit dense inference for Apple Silicon — run 26B–56B models in 6–24 GB RAM."
 readme = "README.md"
 authors = [{ name = "Jason Cho" }]
 license = "Apache-2.0"

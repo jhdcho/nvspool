@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- **Lossless 4-bit Dense runtime (`nvspool dense` / `qwen38-27b`):** Run `Qwen3.8-27B` in `15.7–18.1 GiB` peak OS RAM all the way through `128k` context at `54–75 tok/s` (`512–8k`, `38 tok/s` @ `32k`, `16 tok/s` @ `128k`) via `F_NOCACHE` `DiskEmbedTokens`, 2-in-flight async Blocked Q-SDPA, load-time fused GDN `in_proj`, zero-copy `ReplaySSM`, 1-sync pipelined MTP with SVIP adaptive depth, prompt-dynamic BPE `FRSpecLMHead`, and NVMe `PrefixStateCache` (with owner-only `0700`/`0600` permissions).
+- **Accelerated `Qwen4-35B-A3B` (`qwen4-35b:turbo` & `nvspool qwen4-fast`):** Added `:turbo` (`cap=256`, Fixed `D=5` MTP + zero-copy `ReplaySSM` + resident bypass, `21.1–24.4 GiB` through `128k`, `72–121 tok/s`), `:top4fast` (`< 10 GB` accelerated preset, `23–29 tok/s`), `:exactfast`, and `nvspool pull qwen4-35b --with-mtp` (HTTP-Range extracts and Q4-quantizes the ~0.45 GiB MTP sidecar without downloading the 70 GB bf16 checkpoint).
+- **Unified single-server model switcher (`nvspool app` / `nvspool serve`):** One local process (`http://127.0.0.1:11500/`) now live-switches across standard MoE (`qwen4-35b:top4`, `qwen36-35b`, `gemma4-26b`, `glm47-flash`), accelerated Qwen4 (`:turbo`, `:top4fast`, `:exactfast`), and dense 4-bit (`qwen38-27b`) with strict main-thread MLX affinity and unload-before-load RAM release.
+- **Streamlined Web UI & CLI UX:** Primary dropdown exposes each model's Default mode plus `:turbo` (when MTP is ready), with a **`Custom…`** popover dialog (`/v1/catalog`) for choosing advanced strategies, RAM tiers, and context length; `nvspool models` defaults to concise Bare/`:turbo` modes (`--all` for legacy/advanced tags).
+
 ## 0.1.1
 
 - **CLI discovery (`nvspool models`):** Added `nvspool models` subcommand listing all available profiles, RAM tiers, strategies, default checkpoints, and local install status; added dynamic model, tier, and strategy reference tables to `--help` for `run`, `app`, `serve`, `pull`, and `pack`.
