@@ -674,7 +674,13 @@ class Qwen4WebEngine:
                             reused_tokens = int(mlen)
                             restore_s = float(restored.get("restore_seconds", 0.0))
                             suffix_ids = prompt_ids[reused_tokens:]
-                except Exception:
+                except Exception as exc:
+                    print(
+                        f"[qwen4-fast] prefix-cache restore failed ({type(exc).__name__}: {exc}); "
+                        "falling back to cold prefill",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                     cache = None
                     mtp_cache = None
                     prev_r_tail = None

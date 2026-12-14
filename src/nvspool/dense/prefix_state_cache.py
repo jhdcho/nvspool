@@ -41,6 +41,30 @@ from nvspool.store import NP_DTYPE, _aligned, _open_nocache, _pread_full
 
 _F_NOCACHE: int = getattr(fcntl, "F_NOCACHE", 48)
 _NOCACHE_WRITE_CHUNK: int = 4 * 1024 * 1024  # 4 MiB pwrite chunks
+_NOCACHE_READ_CHUNK: int = 64 * 1024 * 1024  # 64 MiB preadv chunks (avoids macOS >2 GiB EINVAL)
+
+
+def _pread_chunked(
+    fd: int,
+    buf: np.ndarray,
+    offset: int = 0,
+    *,
+    chunk_bytes: int = _NOCACHE_READ_CHUNK,
+) -> int:
+    """Read ``buf`` via bounded ``os.preadv`` chunks (avoids Darwin ``INT32_MAX`` 2 GiB ``EINVAL``)."""
+    view = memoryview(buf)
+    if view.format != "B":
+        view = view.cast("B")
+    total = len(view)
+    done = 0
+    step = max(PAGE, int(chunk_bytes))
+    while done < total:
+        end = min(done + step, total)
+        n = os.preadv(fd, [view[done:end]], offset + done)
+        if n <= 0:
+            raise IOError(f"short read at {offset + done}/{total}")
+        done += n
+    return done
 
 _MX_TO_CODE: dict[mx.Dtype, str] = {
     mx.uint32: "U32",
@@ -809,7 +833,7 @@ class PrefixStateCache:
         buf = _aligned(file_bytes, PAGE)
         fd = _open_nocache(state_path, os.O_RDONLY)
         try:
-            bytes_read = int(_pread_full(fd, buf, 0))
+            bytes_read = int(_pread_chunked(fd, buf, 0))
         finally:
             os.close(fd)
 
