@@ -1239,12 +1239,12 @@ class TestPrefillSpeedups(unittest.TestCase):
         self.assertEqual(stats["sorted_calls"], 4)
 
     def test_presets_prefill_chunk_and_tiled_indexer(self) -> None:
-        """Verify turbo/exactfast use prefill_chunk=1024 and leave tiled QSAIndexer opt-in."""
+        """Verify Qwen4 presets keep zero-RAM-regression prefill_chunk=512 and opt-in tiled QSAIndexer."""
         from nvspool.qwen4_fast.runtime import PRESETS
 
-        self.assertEqual(PRESETS["turbo"]["runtime_kwargs"]["prefill_chunk"], 1024)
+        self.assertEqual(PRESETS["turbo"]["runtime_kwargs"]["prefill_chunk"], 512)
         self.assertFalse(PRESETS["turbo"]["runtime_kwargs"]["enable_tiled_qsa_indexer"])
-        self.assertEqual(PRESETS["exactfast"]["runtime_kwargs"]["prefill_chunk"], 1024)
+        self.assertEqual(PRESETS["exactfast"]["runtime_kwargs"]["prefill_chunk"], 512)
         self.assertFalse(PRESETS["exactfast"]["runtime_kwargs"]["enable_tiled_qsa_indexer"])
         self.assertEqual(PRESETS["top4fast"]["runtime_kwargs"]["prefill_chunk"], 512)
         self.assertFalse(PRESETS["top4fast"]["runtime_kwargs"]["enable_tiled_qsa_indexer"])
