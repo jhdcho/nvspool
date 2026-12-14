@@ -37,10 +37,14 @@ import mlx.nn as nn
 from nvspool import attention as nvspool_attention
 from nvspool.chat import (
     HIDDEN_BLOCKS,
+    INKLING_TOOL,
     STRIP_MARKERS,
+    drop_tool_headers,
     extract_reasoning_blocks,
+    inkling_tool_parser,
     normalize_messages,
     split_tool_blocks,
+    strip_markers as _strip_markers,
 )
 from nvspool.core import Runtime
 from nvspool.profile import Profile, home, resolve, validate_context
@@ -810,12 +814,27 @@ class MoETurboEngine:
         self.started = time.time()
         self.requests = 0
         self.last: Optional[dict[str, Any]] = None
+        vocab = self.tok.get_vocab() if hasattr(self.tok, "get_vocab") else {}
+        tmpl = getattr(self.tok, "chat_template", "") or ""
         self._tool_start = getattr(self.tok, "tool_call_start", None)
         self._tool_end = getattr(self.tok, "tool_call_end", None)
-        self._has_tools = bool(
-            getattr(self.tok, "has_tool_calling", False) and self._tool_start and self._tool_end
+        self.tool_parser = getattr(self.tok, "tool_parser", None)
+        self._inkling_tools = (INKLING_TOOL[0] in vocab and "<|message_model|>" in vocab) or (
+            self._in_vocab(INKLING_TOOL[0]) and self._in_vocab("<|message_model|>")
         )
-        self._hidden = [(s, e) for s, e in HIDDEN_BLOCKS if self._in_vocab(s) and self._in_vocab(e)]
+        if self._inkling_tools:
+            (self._tool_start, self._tool_end), self.tool_parser = INKLING_TOOL, inkling_tool_parser
+        self._has_tools = bool(
+            (getattr(self.tok, "has_tool_calling", False) or self._inkling_tools)
+            and self._tool_start
+            and self._tool_end
+        )
+        self._hidden = [
+            (s, e)
+            for s, e in HIDDEN_BLOCKS
+            if (s in vocab and e in vocab) or (s in tmpl and e in tmpl) or (self._in_vocab(s) and self._in_vocab(e))
+        ]
+        self._strip_markers = [m for m in STRIP_MARKERS if (m in vocab) or self._in_vocab(m)]
 
     def _in_vocab(self, marker: str) -> bool:
         try:
@@ -929,15 +948,17 @@ class MoETurboEngine:
 
         def _clean(text: str, final: bool = False) -> tuple[str, str, list[str]]:
             cur = (open_think + text) if open_think else text
+            if self._inkling_tools:
+                cur = drop_tool_headers(cur, final=final)
+            calls: list[str] = []
+            if self._has_tools:
+                cur, calls, _ = split_tool_blocks(cur, self._tool_start, self._tool_end, final=final)
             thoughts: list[str] = []
             for hs, he in self._hidden:
                 cur, th, _ = extract_reasoning_blocks(cur, hs, he, final=final)
                 thoughts.extend(th)
-            for mk in STRIP_MARKERS:
-                cur = cur.replace(mk, "")
-            calls: list[str] = []
-            if self._has_tools:
-                cur, calls, _ = split_tool_blocks(cur, self._tool_start, self._tool_end, final=final)
+            if self._strip_markers:
+                cur = _strip_markers(cur, self._strip_markers, final=final)
             return cur, "".join(thoughts), calls
 
         def _on_tok(tid: int) -> bool:

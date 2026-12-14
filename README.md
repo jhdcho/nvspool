@@ -42,27 +42,31 @@ uv tool install "nvspool[serve]"     # or: pip install "nvspool[serve]"
 *(Developing from source: `git clone https://github.com/jhdcho/nvspool && cd nvspool && uv sync --extra serve`,
 then prefix commands with `uv run`.)*
 
-### Quick start: Default (`< 10 GB`) vs `:turbo` (`~14–23 GB`)
+### Quick start: Default (`< 10 GB`) vs `:turbo` (`~14–23 GiB`)
 
-> **Run any model by bare name for the everyday RAM-friendly default (`< 10 GB` on MoE); add `:turbo` when you have `~15–23 GB` RAM to spare for all-resident maximum speed.**
+NVSpool offers two primary modes:
+
+- **Default mode (bare model name — `< 10 GB` RAM):** Streams routed experts from SSD so 26B–56B MoE models run comfortably on 16–24 GB Macs alongside browsers and IDEs. Available on **all 5 MoE models** (`qwen4-35b`, `qwen36-35b`, `gemma4-26b`, `glm47-flash`, `inkling2-mini`).
+- **`:turbo` mode (`<model>:turbo` — `~14–23 GiB` through `64k–128k`):** Preloads all experts into unified RAM with zero-sync GPU `Resident-Bypass`, sorted `gather_qmm`, `mx.async_eval` pipelining, and NVMe `PrefixStateCache` (plus Fixed `D=5` MTP + bitwise Q4 QSA on `qwen4-35b:turbo`, and `30×` GDN fusion on `qwen36-35b:turbo`) — matching or beating stock `mlx-lm` speed while using **2–10 GB less RAM** at long context. Available on **all 5 MoE models**.
+- **`qwen38-27b` (dense 27B — no `< 10 GB` mode):** Because `Qwen3.8-27B` is a **dense** model (every parameter is active every token, with no sparse experts to spool), it is the only supported model without a sub-10 GB default and runs in a single lossless 4-bit mode (**`15.7–18.1 GiB` through `128k`**, `54–75 tok/s` with built-in MTP).
 
 ```bash
-# 1. Default (bare model name — aim for < 10 GB RAM, leaves room for IDEs & browsers)
+# 1. Default (< 10 GB RAM on all 5 MoE models — leaves room for IDEs & browsers)
 nvspool pull qwen36-35b && nvspool app qwen36-35b   # 7.6–8.3 GB (short–20k)
 nvspool pull qwen4-35b  && nvspool app qwen4-35b    # 7.7–9.2 GiB (short–34.5k), 10.6 / 13.9 GiB (64k/128k)
 nvspool pull gemma4-26b && nvspool app gemma4-26b   # 6–9.4 GB (use --ram-gb 6 on 16 GB Macs)
 nvspool pull glm47-flash && nvspool app glm47-flash # 8.9 GB (20k)
-#    (Inkling 2 Mini is available on the `feat/inkling2-mini` preview branch pending mlx-lm#2086)
+nvspool pull inkling2-mini && nvspool app inkling2-mini # 8.3–10.0 GB (short–20k; preview mlx-lm#2086)
 
-# 2. :turbo (all-resident pure-GPU bypass + sorted gather_qmm + async_eval + NVMe prefix cache)
+# 2. :turbo (~14–23 GiB all-resident pure-GPU mode — available on all 5 MoE models)
 nvspool pull qwen4-35b --with-mtp
 nvspool app qwen4-35b:turbo     # ~21–23 GiB through 128k, Fixed D=5 MTP, 83–121 tok/s
-nvspool app qwen36-35b:turbo    # ~19–22 GiB through 128k, 30x GDN fusion, 98 / 69 tok/s (short / 20k)
-nvspool app gemma4-26b:turbo    # ~14–17 GiB through 128k, 103 / 76 tok/s (short / 20k)
-nvspool app glm47-flash:turbo   # ~17–22 GiB through 64k, 72 / 36 tok/s (short / 20k)
-nvspool app inkling2-mini:turbo # ~17–22 GiB through 128k (preview mlx-lm#2086), 39 / 35 tok/s (short / 20k)
+nvspool app qwen36-35b:turbo    # ~19.7–21.9 GiB through 128k, 30x GDN fusion + Q8 KV, 98 / 69 tok/s (short / 20k)
+nvspool app gemma4-26b:turbo    # ~14.5–16.8 GiB through 128k, split-router bypass + Q8 global KV, 103 / 76 tok/s
+nvspool app glm47-flash:turbo   # ~16.9–21.9 GiB through 64k, all-resident MLA, 72 / 36 tok/s (short / 20k)
+nvspool app inkling2-mini:turbo # ~17.4–22.2 GiB through 128k (preview mlx-lm#2086), 39 / 35 tok/s, 401 tok/s @ 128k
 
-# 3. Dense 1-mode default (~16–18 GB lossless 4-bit through 128k context, 54–75 tok/s)
+# 3. Dense (Qwen3.8-27B — the only model without a < 10 GB mode; 15.7–18.1 GiB through 128k)
 nvspool pull qwen38-27b
 nvspool app qwen38-27b         # routes automatically to `nvspool dense` (see docs/DENSE.md)
 ```
@@ -73,30 +77,31 @@ every advanced/legacy strategy tag (`:top4`, `:top6`, `:top2`, `:exact`, `:fill7
 
 ## Models & strategies
 
-| Profile | Checkpoint | Size | Everyday default | Optional `:turbo` mode |
-|---|---|---:|---|---|
-| `qwen4-35b` *(preview)*¹ | `mlx-community/Qwen4-35B-A3B-4bit-text` (+ `0.45 GiB` MTP via `--with-mtp`) | 31.3 GB | **`qwen4-35b`** (`< 10 GB` tier, `cap=71`) | **`qwen4-35b:turbo`** (`~21–23 GiB` through `128k`, lossless 8/8 + Fixed `D=5` MTP, `83–121 tok/s`) |
-| `qwen38-27b` *(dense)*² | `mlx-community/Qwen3.8-27B-4bit` *(bundles `0.22 GiB` MTP)* | 14.3 GB | **`qwen38-27b`** (`15.7–18.1 GiB` through `128k`, `54–75 tok/s` — [docs/DENSE.md](docs/DENSE.md)) | *(single optimal lossless mode)* |
-| `qwen36-35b` | `mlx-community/Qwen3.6-35B-A3B-4bit` | 20.4 GB | **`qwen36-35b`** (`10 GB` tier, `cap=71`) | **`qwen36-35b:turbo`** (`~19.7–21.9 GiB` through `128k`, 30× GDN fusion + Q8 KV, `98 / 69 tok/s`) |
-| `gemma4-26b` | `mlx-community/gemma-4-26b-a4b-it-4bit` | 15.3 GB | **`gemma4-26b`** (`6 / 8 / 10 GB` tiers) | **`gemma4-26b:turbo`** (`~14.5–16.8 GiB` through `128k`, split-router bypass + Q8 global KV, `103 / 76 tok/s`) |
-| `glm47-flash` | `mlx-community/GLM-4.7-Flash-4bit` | 16.9 GB | **`glm47-flash`** (`10 GB` tier, `cap=20`) | **`glm47-flash:turbo`** (`~16.9–21.9 GiB` through `64k`, all-resident MLA, `72 / 36 tok/s`) |
-| `inkling2-mini` *(preview)* | `mlx-community/Inkling-2-Mini-4bit` *(requires `mlx-lm#2086`)* | 17.3 GB | **`inkling2-mini`** (`6 / 8 / 10 GB` asymmetric tiers, `17 tok/s`) | **`inkling2-mini:turbo`** (`~17.4–22.2 GiB` through `128k`, `401 tok/s` @ `128k`, `39 / 35 tok/s`) |
+| Profile | Architecture | Checkpoint | Size | Default (`< 10 GB`) | `:turbo` (All-Resident) |
+|---|---|---|---:|---|---|
+| `qwen4-35b` *(preview)*¹ | MoE + PLE | `mlx-community/Qwen4-35B-A3B-4bit-text` (+ `0.45 GiB` MTP) | 31.3 GB | **Yes** — `qwen4-35b` (`< 10 GB`, `cap=71`) | **Yes** — `qwen4-35b:turbo` (`~21–23 GiB` @ `128k`, MTP `D=5`, `83–121 tok/s`) |
+| `qwen36-35b` | MoE (GDN+GQA) | `mlx-community/Qwen3.6-35B-A3B-4bit` | 20.4 GB | **Yes** — `qwen36-35b` (`10 GB`, `cap=71`) | **Yes** — `qwen36-35b:turbo` (`~19.7–21.9 GiB` @ `128k`, 30× GDN + Q8 KV, `98 / 69 tok/s`) |
+| `gemma4-26b` | MoE (SWA+GQA) | `mlx-community/gemma-4-26b-a4b-it-4bit` | 15.3 GB | **Yes** — `gemma4-26b` (`6 / 8 / 10 GB` tiers) | **Yes** — `gemma4-26b:turbo` (`~14.5–16.8 GiB` @ `128k`, Q8 global KV, `103 / 76 tok/s`) |
+| `glm47-flash` | MoE (MLA) | `mlx-community/GLM-4.7-Flash-4bit` | 16.9 GB | **Yes** — `glm47-flash` (`10 GB`, `cap=20`) | **Yes** — `glm47-flash:turbo` (`~16.9–21.9 GiB` @ `64k`, all-resident MLA, `72 / 36 tok/s`) |
+| `inkling2-mini` *(preview)* | Looped MoE | `mlx-community/Inkling-2-Mini-4bit` *(requires `mlx-lm#2086`)* | 17.3 GB | **Yes** — `inkling2-mini` (`6 / 8 / 10 GB` asymmetric) | **Yes** — `inkling2-mini:turbo` (`~17.4–22.2 GiB` @ `128k`, `401 tok/s` @ `128k`, `39 / 35 tok/s`) |
+| `qwen38-27b` *(dense)*² | Dense 27B | `mlx-community/Qwen3.8-27B-4bit` *(bundles `0.22 GiB` MTP)* | 14.3 GB | **No** *(dense — `15.7–18.1 GiB` through `128k`, `54–75 tok/s`)* | *(single lossless dense mode — [docs/DENSE.md](docs/DENSE.md))* |
 
 ¹ **Qwen4-35B-A3B (`qwen4-35b`)** is a 56B-parameter model (35B MoE + 21B PLE n-gram lookup tables,
 `31–32 GB` in 4-bit). NVSpool streams both its routed experts and its 11.5 GB n-gram lookup tables
 from SSD (1.51 GiB stays in RAM), running in **7.7 GB peak RAM** (`23.5 tok/s` default `top4`;
 `765 tok/s` prefill and `9.2 GB` peak RAM at 34.5k context on an external NVMe SSD). Passing
 **`qwen4-35b:turbo`** to `nvspool app` or `nvspool serve` automatically routes to the accelerated
-`nvspool qwen4-fast` MTP engine (`21.1–24.4 GiB` through `128k`). See
+`nvspool qwen4-fast` MTP engine (`21.1–23.0 GiB` phys / `19.5–21.1 GiB` Metal through `128k`). See
 [Try Qwen4-35B-A3B (preview)](#try-qwen4-35b-a3b--qwen38-27b-preview) below for exact setup commands.  
 ² **`Qwen3.8-27B` (`qwen38-27b`)** is a dense 27B hybrid model (`48×` GDN + `16×` GQA) with
-built-in MTP weights — `nvspool app qwen38-27b` and `nvspool serve qwen38-27b` route directly to
-`nvspool dense` ([docs/DENSE.md](docs/DENSE.md)).
+built-in MTP weights — the only supported model without a `< 10 GB` expert-spooled mode.
+`nvspool app qwen38-27b` and `nvspool serve qwen38-27b` route directly to `nvspool dense`
+([docs/DENSE.md](docs/DENSE.md)).
 
 The default MoE tier is 10 GB and the default context limit is 65,536 (64K). All profiles are
 **text-only** (vision towers are skipped; image inputs return HTTP 400). MoE profiles live in
 [src/nvspool/profiles.toml](https://github.com/jhdcho/nvspool/blob/main/src/nvspool/profiles.toml). Each model keeps its own licence (Qwen3.6 /
-Qwen3.8 / Qwen4: Apache-2.0; GLM-4.7-Flash: MIT; Gemma 4: see its model card).
+Qwen3.8 / Qwen4: Apache-2.0; GLM-4.7-Flash: MIT; Gemma 4 / Inkling 2 Mini: see their model cards).
 
 ### Advanced strategies (power users)
 
@@ -104,11 +109,18 @@ All legacy and fine-grained strategy tags remain fully supported via `<profile>:
 `nvspool models --all` to list every tag). Prompt prefill always runs `exact`; strategies control
 reply-token routing and optional acceleration:
 
-- **`turbo`** *(alias `exactfast-mtp`, `qwen4-35b:turbo`, `cap=256`, `~21.1–24.4 GiB` through `128k`)*:
-  Holds all 256 routed experts in RAM with pure-GPU 0-sync `Resident-Bypass`, adds the `0.45 GiB`
-  Q4 MTP sidecar + zero-copy `Qwen4ReplaySSM` (Fixed `D=5`, lossless speculative sampling for
-  thinking mode, multi-turn NVMe `PrefixStateCache`), and streams the 11.5 GB PLE tables from NVMe
-  (**`106–121 tok/s`** at `512–8k`; MTP automatically disables for `cap < 256` or `B >= 2`).
+- **`turbo`** *(all 5 MoE models)*:
+  - **`qwen4-35b:turbo`** *(alias `exactfast-mtp`, `cap=256`, `~21.1–23.0 GiB` through `128k`)*:
+    Holds all 256 routed experts in RAM with pure-GPU 0-sync `Resident-Bypass`, adds the `0.45 GiB`
+    Q4 MTP sidecar + zero-copy `Qwen4ReplaySSM` (Fixed `D=5`), exact `CompactQSAIndexerCache` +
+    bitwise Metal Q4 Quantized-QSA KV, multi-turn NVMe `PrefixStateCache`, and streams the 11.5 GB
+    PLE tables from NVMe (**`83–121 tok/s`** through `128k`, `863–980 tok/s` prefill; MTP
+    automatically disables for `cap < 256` or `B >= 2`).
+  - **`qwen36-35b:turbo` / `gemma4-26b:turbo` / `glm47-flash:turbo` / `inkling2-mini:turbo`** *(generalized `nvspool.turbo`, `~14.5–22.2 GiB` through `64k–128k`)*:
+    Preloads all experts into Path-C slot tensors with 0-sync pure-GPU `Resident-Bypass`, sorted
+    `gather_qmm`, `mx.async_eval` decode pipelining, NVMe `PrefixStateCache` (including
+    `RotatingKVCache` & `CacheList`), Q8 global KV on Qwen3.6 / Gemma 4, and `30×` GDN `in_proj`
+    fusion on Qwen3.6.
 - **`top4fast`** *(`qwen4-35b:top4fast` / `nvspool qwen4-fast --preset default`, `cap=90`, `~8.8–9.9 GiB` at `4k–32k`, `11.6–14.9 GiB` at `64k–128k`)*:
   Stacks load-time `GdnFusion` (`30×` GDN 4→1 `in_proj`), zero-copy `DiskEmbedTokens`, NVMe
   `PrefixStateCache`, and `Blocked Q-SDPA` (native `bf16` QSA active) to reinvest reclaimed RAM into
