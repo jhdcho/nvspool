@@ -54,12 +54,13 @@ nvspool pull gemma4-26b && nvspool app gemma4-26b   # 6–9.4 GB (use --ram-gb 6
 nvspool pull glm47-flash && nvspool app glm47-flash # 8.9 GB (20k)
 #    (Inkling 2 Mini is available on the `feat/inkling2-mini` preview branch pending mlx-lm#2086)
 
-# 2. :turbo (all-resident pure-GPU bypass + sorted gather_qmm + NVMe prefix cache)
+# 2. :turbo (all-resident pure-GPU bypass + sorted gather_qmm + async_eval + NVMe prefix cache)
 nvspool pull qwen4-35b --with-mtp
-nvspool app qwen4-35b:turbo    # ~21–23 GiB through 128k, Fixed D=5 MTP, 83–121 tok/s
-nvspool app qwen36-35b:turbo   # ~19–20 GiB, 30x GDN fusion, ~1,240 tok/s prefill, ~80 tok/s decode (4k)
-nvspool app gemma4-26b:turbo   # ~14–16 GiB, ~1,200 tok/s prefill, ~65–78 tok/s decode (4k)
-nvspool app glm47-flash:turbo  # ~17–18 GiB, ~730 tok/s prefill, ~39 tok/s decode (4k)
+nvspool app qwen4-35b:turbo     # ~21–23 GiB through 128k, Fixed D=5 MTP, 83–121 tok/s
+nvspool app qwen36-35b:turbo    # ~19–22 GiB through 128k, 30x GDN fusion, 98 / 69 tok/s (short / 20k)
+nvspool app gemma4-26b:turbo    # ~14–17 GiB through 128k, 103 / 76 tok/s (short / 20k)
+nvspool app glm47-flash:turbo   # ~17–22 GiB through 64k, 72 / 36 tok/s (short / 20k)
+nvspool app inkling2-mini:turbo # ~17–22 GiB through 128k (preview mlx-lm#2086), 39 / 35 tok/s (short / 20k)
 
 # 3. Dense 1-mode default (~16–18 GB lossless 4-bit through 128k context, 54–75 tok/s)
 nvspool pull qwen38-27b
@@ -76,10 +77,10 @@ every advanced/legacy strategy tag (`:top4`, `:top6`, `:top2`, `:exact`, `:fill7
 |---|---|---:|---|---|
 | `qwen4-35b` *(preview)*¹ | `mlx-community/Qwen4-35B-A3B-4bit-text` (+ `0.45 GiB` MTP via `--with-mtp`) | 31.3 GB | **`qwen4-35b`** (`< 10 GB` tier, `cap=71`) | **`qwen4-35b:turbo`** (`~21–23 GiB` through `128k`, lossless 8/8 + Fixed `D=5` MTP, `83–121 tok/s`) |
 | `qwen38-27b` *(dense)*² | `mlx-community/Qwen3.8-27B-4bit` *(bundles `0.22 GiB` MTP)* | 14.3 GB | **`qwen38-27b`** (`15.7–18.1 GiB` through `128k`, `54–75 tok/s` — [docs/DENSE.md](docs/DENSE.md)) | *(single optimal lossless mode)* |
-| `qwen36-35b` | `mlx-community/Qwen3.6-35B-A3B-4bit` | 20.4 GB | **`qwen36-35b`** (`10 GB` tier, `cap=71`) | **`qwen36-35b:turbo`** (`~19–20 GiB`, all-resident + 30× GDN fusion + Q8 KV, `~80 tok/s` @ 4k) |
-| `gemma4-26b` | `mlx-community/gemma-4-26b-a4b-it-4bit` | 15.3 GB | **`gemma4-26b`** (`6 / 8 / 10 GB` tiers) | **`gemma4-26b:turbo`** (`~14–16 GiB`, all-resident + Q8 global KV, `~65–78 tok/s` @ 4k) |
-| `glm47-flash` | `mlx-community/GLM-4.7-Flash-4bit` | 16.9 GB | **`glm47-flash`** (`10 GB` tier, `cap=20`) | **`glm47-flash:turbo`** (`~17–18 GiB`, all-resident + untied disk embed, `~39 tok/s` @ 4k) |
-| `inkling2-mini` *(preview branch)* | `feat/inkling2-mini` | < 10 GB tier | Preview branch pending upstream `mlx-lm#2086` | — |
+| `qwen36-35b` | `mlx-community/Qwen3.6-35B-A3B-4bit` | 20.4 GB | **`qwen36-35b`** (`10 GB` tier, `cap=71`) | **`qwen36-35b:turbo`** (`~19.7–21.9 GiB` through `128k`, 30× GDN fusion + Q8 KV, `98 / 69 tok/s`) |
+| `gemma4-26b` | `mlx-community/gemma-4-26b-a4b-it-4bit` | 15.3 GB | **`gemma4-26b`** (`6 / 8 / 10 GB` tiers) | **`gemma4-26b:turbo`** (`~14.5–16.8 GiB` through `128k`, split-router bypass + Q8 global KV, `103 / 76 tok/s`) |
+| `glm47-flash` | `mlx-community/GLM-4.7-Flash-4bit` | 16.9 GB | **`glm47-flash`** (`10 GB` tier, `cap=20`) | **`glm47-flash:turbo`** (`~16.9–21.9 GiB` through `64k`, all-resident MLA, `72 / 36 tok/s`) |
+| `inkling2-mini` *(preview)* | `mlx-community/Inkling-2-Mini-4bit` *(requires `mlx-lm#2086`)* | 17.3 GB | **`inkling2-mini`** (`6 / 8 / 10 GB` asymmetric tiers, `17 tok/s`) | **`inkling2-mini:turbo`** (`~17.4–22.2 GiB` through `128k`, `401 tok/s` @ `128k`, `39 / 35 tok/s`) |
 
 ¹ **Qwen4-35B-A3B (`qwen4-35b`)** is a 56B-parameter model (35B MoE + 21B PLE n-gram lookup tables,
 `31–32 GB` in 4-bit). NVSpool streams both its routed experts and its 11.5 GB n-gram lookup tables

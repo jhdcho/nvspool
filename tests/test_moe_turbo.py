@@ -25,14 +25,14 @@ os.environ.setdefault("PF_CPU", "1")
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
-from mlx_lm.models.cache import ArraysCache, KVCache, QuantizedKVCache, RotatingKVCache, make_prompt_cache
+from mlx_lm.models.cache import ArraysCache, CacheList, KVCache, QuantizedKVCache, RotatingKVCache, make_prompt_cache
 
 from nvspool import __main__ as nv_main
 from nvspool.profile import format_models_help, resolve
 from nvspool.qwen4_fast.prefix_cache import Qwen4PrefixStateCache
 from nvspool.qwen4_fast.resident_bypass import bypass_stats, uninstall_resident_bypass
 from nvspool.store import pack
-from nvspool.turbo import MoETurboRuntime, _is_standard_kv_cache, fuse_qwen35_gdn
+from nvspool.turbo import MoETurboRuntime, _collect_mx_arrays, _is_standard_kv_cache, fuse_qwen35_gdn
 from nvspool.unified_serve import backend_for, discover_unified_catalog
 
 
@@ -249,6 +249,42 @@ class TestMoETurbo(unittest.TestCase):
                 )
                 self.assertEqual(kv2.offset, kv.offset)
                 self.assertEqual(qkv2.offset, qkv.offset)
+
+            # Inkling 2 CacheList(RotatingKVCache|KVCache, ArraysCache(4)) exact round-trip
+            rot_i = RotatingKVCache(max_size=8, keep=0)
+            arr_i = ArraysCache(4)
+            kv_i = KVCache()
+            arr_j = ArraysCache(4)
+            mx.random.seed(99)
+            for _ in range(11):
+                k = mx.random.normal((1, 2, 1, 64)).astype(mx.bfloat16)
+                v = mx.random.normal((1, 2, 1, 64)).astype(mx.bfloat16)
+                rot_i.update_and_fetch(k, v)
+                kv_i.update_and_fetch(k, v)
+            arr_i[0] = mx.random.normal((1, 3, 64)).astype(mx.bfloat16)
+            arr_i[2] = mx.random.normal((1, 3, 64)).astype(mx.bfloat16)
+            arr_j[1] = mx.random.normal((1, 3, 64)).astype(mx.bfloat16)
+            mx.eval(rot_i.keys, rot_i.values, kv_i.keys, kv_i.values, arr_i[0], arr_i[2], arr_j[1])
+            info_ink = psc.save(list(range(100, 111)), [CacheList(rot_i, arr_i), CacheList(kv_i, arr_j)], async_write=False)
+
+            t_cache = [CacheList(RotatingKVCache(max_size=8, keep=0), ArraysCache(4)), CacheList(KVCache(), ArraysCache(4))]
+            res_ink = psc.restore(info_ink["prefix_hash"], t_cache)
+            self.assertEqual(res_ink["prefix_len"], 11)
+            self.assertEqual(t_cache[0].caches[0].offset, rot_i.offset)
+            self.assertEqual(t_cache[0].caches[0]._idx, rot_i._idx)
+            self.assertEqual(
+                float(mx.max(mx.abs(t_cache[0].caches[1][0].astype(mx.float32) - arr_i[0].astype(mx.float32))).item()),
+                0.0,
+            )
+            self.assertIsNone(t_cache[0].caches[1][1])
+            self.assertEqual(
+                float(mx.max(mx.abs(t_cache[1].caches[1][1].astype(mx.float32) - arr_j[1].astype(mx.float32))).item()),
+                0.0,
+            )
+            # Verify recursive cache-state collector handles 3-level CacheList.state
+            collected: list[mx.array] = []
+            _collect_mx_arrays(t_cache[0].state, collected)
+            self.assertGreaterEqual(len(collected), 4)
             psc.close()
 
     def test_gemma4_split_bypass_and_q4_global_kv(self) -> None:
@@ -339,9 +375,9 @@ class TestMoETurbo(unittest.TestCase):
                     threads=2,
                 )
                 try:
-                    # GLM keeps bf16 MLA KV cache (auto_kv_bits -> None) and offloads untied embed_tokens
+                    # Default turbo keeps embed_tokens resident for mx.async_eval GPU pipelining
                     self.assertIsNone(rt.kv_bits)
-                    self.assertTrue(rt.embed_info["installed"])
+                    self.assertFalse(rt.embed_info["installed"])
                     out1, st1 = rt.generate_tokens(prompt, max_tokens=4, temperature=0.0, stop_ids={999999})
                     self.assertEqual(out1, stock_tokens)
                     self.assertEqual(st1["reused_tokens"], 0)
@@ -357,17 +393,40 @@ class TestMoETurbo(unittest.TestCase):
                 finally:
                     rt.close()
 
+            # Opt-in DiskEmbedTokens also matches stock tokens bit-for-bit
+            with mock.patch("nvspool.core.load_tokenizer", return_value=_FakeTokenizer()):
+                rt_de = MoETurboRuntime(
+                    packed,
+                    enable_disk_embed=True,
+                    prefill_chunk=40,
+                    enable_prefix_cache=False,
+                    threads=2,
+                )
+                try:
+                    self.assertTrue(rt_de.embed_info["installed"])
+                    out_de, _ = rt_de.generate_tokens(prompt, max_tokens=4, temperature=0.0, stop_ids={999999})
+                    self.assertEqual(out_de, stock_tokens)
+                finally:
+                    rt_de.close()
+
     def test_profile_and_cli_turbo_routing(self) -> None:
-        for name in ("qwen36-35b", "gemma4-26b", "glm47-flash", "qwen4-35b"):
+        for name in ("qwen36-35b", "gemma4-26b", "glm47-flash", "inkling2-mini", "qwen4-35b"):
             p = resolve(name)
             self.assertIn("turbo", p.accelerated_strategies)
         self.assertEqual(backend_for("qwen36-35b", "turbo"), "moe_turbo")
         self.assertEqual(backend_for("gemma4-26b", "turbo"), "moe_turbo")
         self.assertEqual(backend_for("glm47-flash", "turbo"), "moe_turbo")
+        self.assertEqual(backend_for("inkling2-mini", "turbo"), "moe_turbo")
         self.assertEqual(backend_for("qwen4-35b", "turbo"), "qwen4_fast")
 
         short_help = format_models_help(show_all=False)
-        for mid in ("qwen36-35b:turbo", "gemma4-26b:turbo", "glm47-flash:turbo", "qwen4-35b:turbo"):
+        for mid in (
+            "qwen36-35b:turbo",
+            "gemma4-26b:turbo",
+            "glm47-flash:turbo",
+            "inkling2-mini:turbo",
+            "qwen4-35b:turbo",
+        ):
             self.assertIn(mid, short_help)
 
         # `nvspool run <model>:turbo` fails fast with actionable message

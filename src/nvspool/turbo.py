@@ -251,8 +251,21 @@ def _is_tied_embeddings(config: dict[str, Any]) -> bool:
 
 def _project_last_hidden(model: Any, h: mx.array) -> Optional[mx.array]:
     """Project only the final token hidden state ``h[:, -1:, :]`` through ``lm_head`` (+ softcap)."""
-    lm = getattr(model, "language_model", model)
     h_last = h[:, -1:, :]
+    # Inkling 2 layout: model.model.language_model + model.lm_head + args.text.final_logit_softcapping
+    if hasattr(model, "model") and hasattr(model.model, "language_model") and hasattr(model, "lm_head"):
+        out = model.lm_head(h_last)
+        text = getattr(getattr(model, "args", None), "text", None)
+        softcap = getattr(text, "final_logit_softcapping", None)
+        if softcap is not None:
+            cap = float(softcap)
+            out = mx.tanh(out.astype(mx.float32) / cap) * cap
+        unpadded = getattr(text, "unpadded_vocab_size", None)
+        if unpadded is not None:
+            out = out[..., : int(unpadded)]
+        return out
+
+    lm = getattr(model, "language_model", model)
     tie = bool(getattr(lm, "tie_word_embeddings", False))
     if tie:
         inner = getattr(lm, "model", None)
@@ -277,7 +290,9 @@ def _project_last_hidden(model: Any, h: mx.array) -> Optional[mx.array]:
 
 
 def _forward_trunk_only(model: Any, chunk: mx.array, cache: list[Any]) -> Optional[mx.array]:
-    """Run only the transformer trunk (skipping ``lm_head``) when the model exposes ``.model``."""
+    """Run only the transformer trunk (skipping ``lm_head``) when the model exposes a text trunk."""
+    if hasattr(model, "model") and hasattr(model.model, "language_model"):
+        return model.model.language_model(chunk, cache=cache)
     lm = getattr(model, "language_model", model)
     inner = getattr(lm, "model", None)
     if inner is None:
@@ -285,14 +300,15 @@ def _forward_trunk_only(model: Any, chunk: mx.array, cache: list[Any]) -> Option
     return inner(chunk, cache=cache)
 
 
-def _sample_next(
+def _sample_next_mx(
     logits_1d: mx.array,
     *,
     temperature: float = 0.0,
     top_p: float = 1.0,
-) -> int:
+) -> mx.array:
+    """Sample next token ID as a 0-D MLX scalar array (stays on GPU for ``mx.async_eval`` pipelining)."""
     if temperature <= 0.0:
-        return int(mx.argmax(logits_1d).item())
+        return mx.argmax(logits_1d).astype(mx.int32)
     scaled = logits_1d.astype(mx.float32) / float(temperature)
     if 0.0 < top_p < 1.0:
         probs = mx.softmax(scaled, axis=-1)
@@ -302,9 +318,18 @@ def _sample_next(
         keep = cdf - sorted_probs <= float(top_p)
         filtered = mx.where(keep, sorted_probs, 0.0)
         filtered = filtered / mx.maximum(filtered.sum(), mx.array(1e-12, dtype=mx.float32))
-        pick = int(mx.random.categorical(mx.log(mx.maximum(filtered, mx.array(1e-30, dtype=mx.float32)))).item())
-        return int(order[pick].item())
-    return int(mx.random.categorical(scaled).item())
+        pick = mx.random.categorical(mx.log(mx.maximum(filtered, mx.array(1e-30, dtype=mx.float32))))
+        return order[pick].astype(mx.int32)
+    return mx.random.categorical(scaled).astype(mx.int32)
+
+
+def _sample_next(
+    logits_1d: mx.array,
+    *,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+) -> int:
+    return int(_sample_next_mx(logits_1d, temperature=temperature, top_p=top_p).item())
 
 
 def _is_standard_kv_cache(c: Any) -> bool:
@@ -320,21 +345,22 @@ def _is_standard_kv_cache(c: Any) -> bool:
     )
 
 
+def _collect_mx_arrays(obj: Any, out: list[mx.array]) -> None:
+    if isinstance(obj, mx.array):
+        out.append(obj)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _collect_mx_arrays(item, out)
+    elif isinstance(obj, dict):
+        for item in obj.values():
+            _collect_mx_arrays(item, out)
+
+
 def _eval_cache_state(cache: Sequence[Any]) -> None:
     arrays: list[mx.array] = []
     for c in cache:
         if hasattr(c, "state"):
-            st = c.state
-            if isinstance(st, (list, tuple)):
-                for item in st:
-                    if isinstance(item, mx.array):
-                        arrays.append(item)
-                    elif isinstance(item, (list, tuple)):
-                        for sub in item:
-                            if isinstance(sub, mx.array):
-                                arrays.append(sub)
-            elif isinstance(st, mx.array):
-                arrays.append(st)
+            _collect_mx_arrays(c.state, arrays)
     if arrays:
         mx.eval(*arrays)
 
@@ -349,9 +375,9 @@ class MoETurboRuntime(Runtime):
         kv_bits: Optional[int] = None,
         kv_group_size: int = 64,
         auto_kv_bits: bool = True,
-        enable_disk_embed: bool = True,
+        enable_disk_embed: bool = False,
         enable_gdn_fusion: bool = True,
-        attn_budget_mb: int = 256,
+        attn_budget_mb: Optional[int] = None,
         prefill_chunk: Optional[int] = None,
         cache_limit_mb: int = 256,
         threads: int = 8,
@@ -364,7 +390,7 @@ class MoETurboRuntime(Runtime):
         n_experts = int(man["experts"])
 
         self._prefill_chunk_arg = prefill_chunk
-        self.attn_budget_mb = int(attn_budget_mb)
+        self._attn_budget_arg = attn_budget_mb
         self.kv_group_size = int(kv_group_size)
         self._prev_cache_limit: Optional[int] = None
         if cache_limit_mb and int(cache_limit_mb) > 0:
@@ -390,8 +416,16 @@ class MoETurboRuntime(Runtime):
         self.model_type = _model_type_of(self.config)
         # MLA models (glm4_moe_lite) re-project all Lk cached latents per chunk, so larger chunks
         # avoid 4x redundant embed_q/unembed_out passes while attention.py bounds score RAM.
-        default_chunk = 2048 if self.model_type == "glm4_moe_lite" else 512
+        # Inkling 2 uses its own tiled relative_attention kernel (attn_budget_mb=0, chunk=1024).
+        if self.model_type == "glm4_moe_lite":
+            default_chunk = 2048
+        elif self.model_type in ("inkling2_loop", "inkling2"):
+            default_chunk = 1024
+        else:
+            default_chunk = 512
         self.prefill_chunk = max(64, int(default_chunk if self._prefill_chunk_arg is None else self._prefill_chunk_arg))
+        default_attn_budget = 0 if self.model_type in ("inkling2_loop", "inkling2") else 256
+        self.attn_budget_mb = int(default_attn_budget if self._attn_budget_arg is None else self._attn_budget_arg)
         self.tied_embeddings = _is_tied_embeddings(self.config)
         if kv_bits is not None:
             self.kv_bits: Optional[int] = int(kv_bits)
@@ -604,25 +638,66 @@ class MoETurboRuntime(Runtime):
         out_ids: list[int] = []
         finish_reason = "length"
         t_dec0 = time.perf_counter()
-        cur_logits = logits[0, -1]
+        n_max = max(0, int(max_tokens))
+        use_async = not bool(self.embed_info.get("installed", False))
+        cache_over_advanced = False
 
-        for _ in range(max(0, int(max_tokens))):
-            tok = _sample_next(cur_logits, temperature=temperature, top_p=top_p)
-            if tok in stop_set:
-                finish_reason = "stop"
-                break
-            out_ids.append(tok)
-            if on_token is not None and on_token(tok) is False:
-                finish_reason = "stop"
-                break
-            if len(out_ids) >= int(max_tokens):
-                break
-            step_in = mx.array([[tok]], dtype=mx.int32)
-            cur_logits = self.model(step_in, cache=cache)[0, -1]
-            mx.eval(cur_logits)
+        if n_max > 0 and use_async:
+            # 1-step GPU async pipelining (mirrors mlx_lm.generate_step): overlap token t+1
+            # Metal execution with token t CPU extraction and detokenization.
+            y = _sample_next_mx(logits[0, -1], temperature=temperature, top_p=top_p)
+            mx.async_eval(y)
+            for step_i in range(n_max):
+                if (step_i + 1) < n_max:
+                    next_logits = self.model(y[None, None], cache=cache)[0, -1]
+                    next_y: Optional[mx.array] = _sample_next_mx(
+                        next_logits, temperature=temperature, top_p=top_p
+                    )
+                    mx.async_eval(next_y)
+                else:
+                    next_y = None
+                tok = int(y.item())
+                if tok in stop_set:
+                    finish_reason = "stop"
+                    if next_y is not None:
+                        mx.eval(next_y)
+                        cache_over_advanced = True
+                    break
+                out_ids.append(tok)
+                if on_token is not None and on_token(tok) is False:
+                    finish_reason = "stop"
+                    if next_y is not None:
+                        mx.eval(next_y)
+                        cache_over_advanced = True
+                    break
+                if next_y is None:
+                    break
+                y = next_y
+        else:
+            cur_logits = logits[0, -1]
+            for _ in range(n_max):
+                tok = _sample_next(cur_logits, temperature=temperature, top_p=top_p)
+                if tok in stop_set:
+                    finish_reason = "stop"
+                    break
+                out_ids.append(tok)
+                if on_token is not None and on_token(tok) is False:
+                    finish_reason = "stop"
+                    break
+                if len(out_ids) >= n_max:
+                    break
+                step_in = mx.array([[tok]], dtype=mx.int32)
+                cur_logits = self.model(step_in, cache=cache)[0, -1]
+                mx.eval(cur_logits)
 
         dec_s = time.perf_counter() - t_dec0
-        if use_prefix_cache and self.prefix_cache is not None and out_ids and (len(prompt_tokens) + len(out_ids)) >= 64:
+        if (
+            use_prefix_cache
+            and not cache_over_advanced
+            and self.prefix_cache is not None
+            and out_ids
+            and (len(prompt_tokens) + len(out_ids)) >= 64
+        ):
             try:
                 self.prefix_cache.save([*prompt_tokens, *out_ids], cache, async_write=True)
             except Exception:

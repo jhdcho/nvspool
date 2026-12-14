@@ -753,7 +753,24 @@ class Qwen4PrefixStateCache:
         for idx, c in enumerate(cache):
             if hasattr(c, "caches"):
                 for sub_i, sub_c in enumerate(c.caches):
-                    _plan_kv_obj(sub_c, layer_idx=idx, sub_idx=sub_i)
+                    if hasattr(sub_c, "cache") and not hasattr(sub_c, "keys"):
+                        n_slots = len(sub_c.cache)
+                        for slot_i, arr in enumerate(sub_c.cache):
+                            if arr is None:
+                                continue
+                            _plan_tensor(
+                                f"cachelist_arrays.{idx}.{sub_i}.{slot_i}",
+                                arr,
+                                extra={
+                                    "kind": "cachelist_arrays_slot",
+                                    "layer": idx,
+                                    "sub_idx": sub_i,
+                                    "slot": slot_i,
+                                    "num_slots": n_slots,
+                                },
+                            )
+                    else:
+                        _plan_kv_obj(sub_c, layer_idx=idx, sub_idx=sub_i)
             elif hasattr(c, "cache") and not hasattr(c, "keys"):
                 n_slots = len(c.cache)
                 for slot_i, arr in enumerate(c.cache):
@@ -877,9 +894,17 @@ class Qwen4PrefixStateCache:
         for c in template_cache:
             if hasattr(c, "caches"):
                 for sub_c in c.caches:
-                    sub_c.keys = None
-                    sub_c.values = None
-                    sub_c.offset = 0
+                    if hasattr(sub_c, "cache") and not hasattr(sub_c, "keys"):
+                        for si in range(len(sub_c.cache)):
+                            sub_c.cache[si] = None
+                        sub_c.lengths = None
+                        sub_c.left_padding = None
+                    else:
+                        sub_c.keys = None
+                        sub_c.values = None
+                        sub_c.offset = 0
+                        if hasattr(sub_c, "_idx"):
+                            sub_c._idx = 0
             elif hasattr(c, "cache") and not hasattr(c, "keys"):
                 for si in range(len(c.cache)):
                     c.cache[si] = None
@@ -893,6 +918,7 @@ class Qwen4PrefixStateCache:
                     c._idx = 0
 
         cachelist_dense_parts: dict[tuple[int, int], dict[str, Any]] = {}
+        cachelist_rotating_parts: dict[tuple[int, int], dict[str, Any]] = {}
         cachelist_quant_parts: dict[tuple[int, int, str], dict[int, mx.array]] = {}
         cachelist_quant_meta: dict[tuple[int, int], tuple[int, int, int]] = {}
         cachelist_compact_parts: dict[tuple[int, int], dict[str, Any]] = {}
@@ -918,12 +944,38 @@ class Qwen4PrefixStateCache:
                 c[slot_i] = arr
                 c.lengths = None
                 c.left_padding = None
+            elif kind == "cachelist_arrays_slot":
+                layer_i = int(entry["layer"])
+                sub_i = int(entry["sub_idx"])
+                slot_i = int(entry["slot"])
+                sub_c = template_cache[layer_i].caches[sub_i]
+                if not hasattr(sub_c, "cache") or slot_i >= len(sub_c.cache):
+                    raise ValueError(
+                        f"Layer {layer_i}[{sub_i}] template cache mismatch for cachelist_arrays_slot[{slot_i}]"
+                    )
+                sub_c[slot_i] = arr
+                sub_c.lengths = None
+                sub_c.left_padding = None
             elif kind == "cachelist_kv_dense":
                 layer_i = int(entry["layer"])
                 sub_i = int(entry["sub_idx"])
                 role = str(entry["role"])
                 d = cachelist_dense_parts.setdefault(
                     (layer_i, sub_i), {"kv_offset": int(entry["kv_offset"])}
+                )
+                d[role] = arr
+            elif kind == "cachelist_rotating_kv_dense":
+                layer_i = int(entry["layer"])
+                sub_i = int(entry["sub_idx"])
+                role = str(entry["role"])
+                d = cachelist_rotating_parts.setdefault(
+                    (layer_i, sub_i),
+                    {
+                        "kv_offset": int(entry["kv_offset"]),
+                        "max_size": int(entry["max_size"]),
+                        "keep": int(entry.get("keep", 0)),
+                        "rot_idx": int(entry.get("rot_idx", 0)),
+                    },
                 )
                 d[role] = arr
             elif kind == "cachelist_kv_quant":
@@ -984,6 +1036,15 @@ class Qwen4PrefixStateCache:
             sub_c.keys = d["k"]
             sub_c.values = d["v"]
             sub_c.offset = int(d["kv_offset"])
+
+        for (layer_i, sub_i), d in cachelist_rotating_parts.items():
+            sub_c = template_cache[layer_i].caches[sub_i]
+            sub_c.keys = d["k"]
+            sub_c.values = d["v"]
+            sub_c.offset = int(d["kv_offset"])
+            sub_c.max_size = int(d["max_size"])
+            sub_c.keep = int(d["keep"])
+            sub_c._idx = int(d["rot_idx"])
 
         for (layer_i, sub_i), (kv_off, bits, gs) in cachelist_quant_meta.items():
             sub_c = template_cache[layer_i].caches[sub_i]
