@@ -580,6 +580,67 @@ class TestUnifiedServe(unittest.TestCase):
                 self.assertEqual(buf.tobytes(), payload)
                 self.assertEqual(calls, [32768, 32768, 32768])
 
+    def test_pull_qwen38_dense_download_pack_reuse_and_find(self) -> None:
+        from nvspool import pull as nvspool_pull
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dl_dir = root / "dl"
+            store_dir = root / "store" / "qwen38-27b"
+            events: list[str] = []
+
+            def _fake_dl(repo_id: str, local_dir: Path, revision: Any) -> str:
+                events.append(f"download:{repo_id}")
+                Path(local_dir).mkdir(parents=True, exist_ok=True)
+                (Path(local_dir) / "config.json").write_text('{"model_type":"qwen3_5"}', encoding="utf-8")
+                return str(local_dir)
+
+            def _fake_pack(src: Path, out: Path, *, log: Any = print) -> str:
+                events.append(f"pack:{Path(out).name}")
+                _make_fake_dense_store(Path(out).parent, Path(out).name)
+                return str(out)
+
+            # 1. Fresh pull downloads, packs, verifies, and removes temporary download dir
+            res = nvspool_pull.pull(
+                "qwen38-27b",
+                store_dir=str(store_dir),
+                download_dir=str(dl_dir),
+                search_roots=[],
+                download_fn=_fake_dl,
+                pack_dense_fn=_fake_pack,
+                free_gb_fn=lambda _: 100.0,
+                log=lambda *_: None,
+            )
+            self.assertEqual(res, str(store_dir))
+            self.assertEqual(events, ["download:mlx-community/Qwen3.8-27B-4bit", "pack:qwen38-27b"])
+            self.assertFalse(dl_dir.exists())
+
+            # 2. Second pull short-circuits when dense store is already ready
+            events.clear()
+            res2 = nvspool_pull.pull(
+                "qwen38-27b",
+                store_dir=str(store_dir),
+                download_dir=str(dl_dir),
+                search_roots=[],
+                download_fn=_fake_dl,
+                pack_dense_fn=_fake_pack,
+                free_gb_fn=lambda _: 100.0,
+                log=lambda *_: None,
+            )
+            self.assertEqual(res2, str(store_dir))
+            self.assertEqual(events, [])
+
+            # 3. --storage shared is cleanly rejected for dense stores
+            with self.assertRaises(SystemExit):
+                nvspool_pull.pull("qwen38-27b", storage_mode="shared", store_dir=str(root / "other"), log=lambda *_: None)
+
+            # 4. nvspool pull qwen38-27b --find works cleanly without profile error
+            buf = io.StringIO()
+            with mock.patch("nvspool.pull.find_existing", return_value=[]):
+                with redirect_stdout(buf):
+                    nvspool_pull.main(["qwen38-27b", "--find"])
+            self.assertIn("no existing local copy of qwen38-27b", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
