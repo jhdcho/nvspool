@@ -308,7 +308,11 @@ def _models_main(argv):
         else:
             modes = [f"{name} (<10 GB default)"]
             if "turbo" in p.accelerated_strategies:
-                modes.append(f"{name}:turbo (~20 GB, MTP)")
+                if name == "qwen4-35b":
+                    modes.append(f"{name}:turbo (~20 GB, MTP)")
+                else:
+                    est = f"~{round(p.size_gb)} GB, " if p.size_gb else ""
+                    modes.append(f"{name}:turbo ({est}all-resident)")
             print(f"{name:14s}  {size:8s}  tiers: {tiers:15s}  modes: {', '.join(modes)}")
         print(f"{'':14s}  repo: {p.repo or '-'}  |  {status}")
 
@@ -377,6 +381,11 @@ def main(argv):
                 raise SystemExit(
                     f"qwen4-35b:{tag} runs on the accelerated qwen4-fast server; "
                     f"use 'nvspool app qwen4-35b:{tag}' or 'nvspool serve qwen4-35b:{tag}'."
+                )
+            if sep and tag == "turbo" and base != "qwen38-27b":
+                raise SystemExit(
+                    f"{base}:turbo runs on the unified turbo server; "
+                    f"use 'nvspool app {base}:turbo' or 'nvspool serve {base}:turbo'."
                 )
             if base == "qwen38-27b":
                 if any(t in ("-h", "--help") for t in run_flags):

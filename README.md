@@ -42,9 +42,9 @@ uv tool install "nvspool[serve]"     # or: pip install "nvspool[serve]"
 *(Developing from source: `git clone https://github.com/jhdcho/nvspool && cd nvspool && uv sync --extra serve`,
 then prefix commands with `uv run`.)*
 
-### Quick start: Default (`< 10 GB`) vs `:turbo` (`~20 GB`)
+### Quick start: Default (`< 10 GB`) vs `:turbo` (`~14–23 GB`)
 
-> **Run any model by bare name for the everyday RAM-friendly default (`< 10 GB` on MoE); add `:turbo` when you have `~20–24 GB` RAM to spare for maximum speed.**
+> **Run any model by bare name for the everyday RAM-friendly default (`< 10 GB` on MoE); add `:turbo` when you have `~15–23 GB` RAM to spare for all-resident maximum speed.**
 
 ```bash
 # 1. Default (bare model name — aim for < 10 GB RAM, leaves room for IDEs & browsers)
@@ -54,9 +54,12 @@ nvspool pull gemma4-26b && nvspool app gemma4-26b   # 6–9.4 GB (use --ram-gb 6
 nvspool pull glm47-flash && nvspool app glm47-flash # 8.9 GB (20k)
 #    (Inkling 2 Mini is available on the `feat/inkling2-mini` preview branch pending mlx-lm#2086)
 
-# 2. :turbo (~20–24 GB RAM, 100% lossless 8/8 experts + Fixed D=5 MTP, 106–121 tok/s up to 128k)
+# 2. :turbo (all-resident pure-GPU bypass + sorted gather_qmm + NVMe prefix cache)
 nvspool pull qwen4-35b --with-mtp
-nvspool app qwen4-35b:turbo    # routes automatically to the accelerated MTP engine
+nvspool app qwen4-35b:turbo    # ~21–23 GiB through 128k, Fixed D=5 MTP, 83–121 tok/s
+nvspool app qwen36-35b:turbo   # ~19–20 GiB, 30x GDN fusion, ~1,240 tok/s prefill, ~80 tok/s decode (4k)
+nvspool app gemma4-26b:turbo   # ~14–16 GiB, ~1,200 tok/s prefill, ~65–78 tok/s decode (4k)
+nvspool app glm47-flash:turbo  # ~17–18 GiB, ~730 tok/s prefill, ~39 tok/s decode (4k)
 
 # 3. Dense 1-mode default (~16–18 GB lossless 4-bit through 128k context, 54–75 tok/s)
 nvspool pull qwen38-27b
@@ -69,13 +72,13 @@ every advanced/legacy strategy tag (`:top4`, `:top6`, `:top2`, `:exact`, `:fill7
 
 ## Models & strategies
 
-| Profile | Checkpoint | Size | Everyday default | Optional high-speed mode |
+| Profile | Checkpoint | Size | Everyday default | Optional `:turbo` mode |
 |---|---|---:|---|---|
-| `qwen4-35b` *(preview)*¹ | `mlx-community/Qwen4-35B-A3B-4bit-text` (+ `0.45 GiB` MTP via `--with-mtp`) | 31.3 GB | **`qwen4-35b`** (`< 10 GB` tier, `cap=71`) | **`qwen4-35b:turbo`** (`~21–24 GiB`, lossless 8/8 + Fixed `D=5` MTP, `106–121 tok/s`) |
+| `qwen4-35b` *(preview)*¹ | `mlx-community/Qwen4-35B-A3B-4bit-text` (+ `0.45 GiB` MTP via `--with-mtp`) | 31.3 GB | **`qwen4-35b`** (`< 10 GB` tier, `cap=71`) | **`qwen4-35b:turbo`** (`~21–23 GiB` through `128k`, lossless 8/8 + Fixed `D=5` MTP, `83–121 tok/s`) |
 | `qwen38-27b` *(dense)*² | `mlx-community/Qwen3.8-27B-4bit` *(bundles `0.22 GiB` MTP)* | 14.3 GB | **`qwen38-27b`** (`15.7–18.1 GiB` through `128k`, `54–75 tok/s` — [docs/DENSE.md](docs/DENSE.md)) | *(single optimal lossless mode)* |
-| `qwen36-35b` | `mlx-community/Qwen3.6-35B-A3B-4bit` | 20.4 GB | **`qwen36-35b`** (`10 GB` tier, `cap=71`) | `--ram-gb 15` (`cap=136`) |
-| `gemma4-26b` | `mlx-community/gemma-4-26b-a4b-it-4bit` | 15.3 GB | **`gemma4-26b`** (`6 / 8 / 10 GB` tiers) | — |
-| `glm47-flash` | `mlx-community/GLM-4.7-Flash-4bit` | 16.9 GB | **`glm47-flash`** (`10 GB` tier, `cap=20`) | — |
+| `qwen36-35b` | `mlx-community/Qwen3.6-35B-A3B-4bit` | 20.4 GB | **`qwen36-35b`** (`10 GB` tier, `cap=71`) | **`qwen36-35b:turbo`** (`~19–20 GiB`, all-resident + 30× GDN fusion + Q8 KV, `~80 tok/s` @ 4k) |
+| `gemma4-26b` | `mlx-community/gemma-4-26b-a4b-it-4bit` | 15.3 GB | **`gemma4-26b`** (`6 / 8 / 10 GB` tiers) | **`gemma4-26b:turbo`** (`~14–16 GiB`, all-resident + Q8 global KV, `~65–78 tok/s` @ 4k) |
+| `glm47-flash` | `mlx-community/GLM-4.7-Flash-4bit` | 16.9 GB | **`glm47-flash`** (`10 GB` tier, `cap=20`) | **`glm47-flash:turbo`** (`~17–18 GiB`, all-resident + untied disk embed, `~39 tok/s` @ 4k) |
 | `inkling2-mini` *(preview branch)* | `feat/inkling2-mini` | < 10 GB tier | Preview branch pending upstream `mlx-lm#2086` | — |
 
 ¹ **Qwen4-35B-A3B (`qwen4-35b`)** is a 56B-parameter model (35B MoE + 21B PLE n-gram lookup tables,

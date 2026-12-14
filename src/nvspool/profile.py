@@ -119,7 +119,11 @@ def format_models_help(profiles=PROFILES, *, show_all=False):
         else:
             modes = [f"{name} (<10 GB default)"]
             if "turbo" in p.accelerated_strategies:
-                modes.append(f"{name}:turbo (~20 GB, MTP)")
+                if name == "qwen4-35b":
+                    modes.append(f"{name}:turbo (~20 GB, MTP)")
+                else:
+                    est = f"~{round(p.size_gb)} GB, " if p.size_gb else ""
+                    modes.append(f"{name}:turbo ({est}all-resident)")
             lines.append(f"  {name:14s}  tiers: {tiers:16s}  modes: {', '.join(modes)}")
     lines.append(f"  {'qwen38-27b':14s}  tiers: {'16–18 GB (128k)':16s}  modes: qwen38-27b (lossless dense default)")
     lines.append("examples:")

@@ -687,6 +687,28 @@ class Qwen4PrefixStateCache:
                 return
             if getattr(c_obj, "keys", None) is None:
                 return
+            if hasattr(c_obj, "max_size") and hasattr(c_obj, "_idx"):
+                rot_len = min(kv_off, int(c_obj.keys.shape[2]))
+                kind = "cachelist_rotating_kv_dense" if sub_idx is not None else "rotating_kv_dense"
+                for role, arr in (("k", c_obj.keys), ("v", c_obj.values)):
+                    extra = {
+                        "kind": kind,
+                        "layer": layer_idx,
+                        "role": role,
+                        "kv_offset": kv_off,
+                        "max_size": int(c_obj.max_size),
+                        "keep": int(getattr(c_obj, "keep", 0)),
+                        "rot_idx": int(getattr(c_obj, "_idx", 0)),
+                    }
+                    if sub_idx is not None:
+                        extra["sub_idx"] = sub_idx
+                    _plan_tensor(
+                        f"{prefix}.{role}",
+                        arr,
+                        kv_slice_len=rot_len,
+                        extra=extra,
+                    )
+                return
             if hasattr(c_obj, "bits"):
                 kv_bits_seen = int(c_obj.bits)
                 kv_group_size_seen = int(c_obj.group_size)
@@ -867,12 +889,15 @@ class Qwen4PrefixStateCache:
                 c.keys = None
                 c.values = None
                 c.offset = 0
+                if hasattr(c, "_idx"):
+                    c._idx = 0
 
         cachelist_dense_parts: dict[tuple[int, int], dict[str, Any]] = {}
         cachelist_quant_parts: dict[tuple[int, int, str], dict[int, mx.array]] = {}
         cachelist_quant_meta: dict[tuple[int, int], tuple[int, int, int]] = {}
         cachelist_compact_parts: dict[tuple[int, int], dict[str, Any]] = {}
         kv_dense_parts: dict[int, dict[str, Any]] = {}
+        rotating_kv_parts: dict[int, dict[str, Any]] = {}
         kv_quant_parts: dict[tuple[int, str], dict[int, mx.array]] = {}
         kv_quant_meta: dict[int, tuple[int, int, int]] = {}
         to_eval: list[mx.array] = []
@@ -930,6 +955,19 @@ class Qwen4PrefixStateCache:
                 role = str(entry["role"])
                 d = kv_dense_parts.setdefault(layer_i, {"kv_offset": int(entry["kv_offset"])})
                 d[role] = arr
+            elif kind == "rotating_kv_dense":
+                layer_i = int(entry["layer"])
+                role = str(entry["role"])
+                d = rotating_kv_parts.setdefault(
+                    layer_i,
+                    {
+                        "kv_offset": int(entry["kv_offset"]),
+                        "max_size": int(entry["max_size"]),
+                        "keep": int(entry.get("keep", 0)),
+                        "rot_idx": int(entry.get("rot_idx", 0)),
+                    },
+                )
+                d[role] = arr
             elif kind == "kv_quant":
                 layer_i = int(entry["layer"])
                 role = str(entry["role"])
@@ -972,6 +1010,15 @@ class Qwen4PrefixStateCache:
             c.keys = d["k"]
             c.values = d["v"]
             c.offset = int(d["kv_offset"])
+
+        for layer_i, d in rotating_kv_parts.items():
+            c = template_cache[layer_i]
+            c.keys = d["k"]
+            c.values = d["v"]
+            c.offset = int(d["kv_offset"])
+            c.max_size = int(d["max_size"])
+            c.keep = int(d["keep"])
+            c._idx = int(d["rot_idx"])
 
         for layer_i, (kv_off, bits, gs) in kv_quant_meta.items():
             c = template_cache[layer_i]

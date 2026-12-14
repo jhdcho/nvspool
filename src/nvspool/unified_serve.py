@@ -50,11 +50,13 @@ _QWEN4_MTP_STRATEGIES = frozenset({"turbo", "exactfast-mtp"})
 
 
 def backend_for(name: str, strategy: Optional[str] = None) -> str:
-    """Return the runtime backend key ('standard' | 'qwen4_fast' | 'dense') for a model/strategy."""
+    """Return the runtime backend key ('standard' | 'qwen4_fast' | 'moe_turbo' | 'dense') for a model/strategy."""
     if name == DENSE_PROFILE_NAME:
         return "dense"
     if name == "qwen4-35b" and strategy in QWEN4_FAST_STRATEGIES:
         return "qwen4_fast"
+    if strategy == "turbo":
+        return "moe_turbo"
     return "standard"
 
 
@@ -130,15 +132,27 @@ def discover_unified_catalog(
         overrides=moe_overrides,
     )
 
-    # Keep the primary dropdown concise: each model exposes its default mode only
-    # (plus :turbo where MTP fast mode is implemented and locally ready). Every
-    # supported strategy remains in entry["strategies"] for the Custom... popover & API.
+    # Keep the primary dropdown concise: each model exposes its default mode plus :turbo
+    # where accelerated mode is configured (and for qwen4-35b, when MTP sidecar is ready).
+    # Every supported strategy remains in entry["strategies"] for the Custom... popover & API.
     for name, raw_entry in list(catalog.items()):
         entry = dict(raw_entry)
         std_strats = list(entry.get("strategies") or ())
         default_strat = entry.get("default_strategy") or (std_strats[0] if std_strats else "top4")
-        entry["strategies"] = std_strats
-        entry["model_names"] = [f"{name}:{default_strat}"]
+        try:
+            prof = resolve(name, profiles=profiles)
+            accel = tuple(getattr(prof, "accelerated_strategies", ()) or ())
+        except SystemExit:
+            accel = ()
+        merged_strats = list(std_strats)
+        primary_models = [f"{name}:{default_strat}"]
+        if name != "qwen4-35b" and "turbo" in accel:
+            if "turbo" not in merged_strats:
+                merged_strats.append("turbo")
+            if f"{name}:turbo" not in primary_models:
+                primary_models.append(f"{name}:turbo")
+        entry["strategies"] = merged_strats
+        entry["model_names"] = primary_models
         entry["has_mtp"] = False
         catalog[name] = entry
 
@@ -386,7 +400,7 @@ class UnifiedMainThreadWorker:
             )
         target_backend = backend_for(name, eff_strategy)
 
-        if ram_gb is not None and target_backend in ("dense", "qwen4_fast"):
+        if ram_gb is not None and target_backend in ("dense", "qwen4_fast", "moe_turbo"):
             raise ValueError(
                 f"{name}:{eff_strategy} uses a fixed memory configuration and does not support ram_gb={ram_gb}"
             )
@@ -1050,7 +1064,7 @@ def main(argv: Optional[list[str]] = None, *, open_browser: bool = False) -> int
         initial_backend = backend_for(initial_base, initial_tag)
         if initial_base == DENSE_PROFILE_NAME and initial_tag not in (None, "exact"):
             raise SystemExit(f"qwen38-27b: strategy {initial_tag!r} not offered; use 'qwen38-27b' or 'qwen38-27b:exact'")
-        if initial_backend in ("qwen4_fast", "dense"):
+        if initial_backend in ("qwen4_fast", "moe_turbo", "dense"):
             if a.ram_gb is not None:
                 raise SystemExit(
                     f"{a.model}: unsupported option '--ram-gb' "
@@ -1078,7 +1092,7 @@ def main(argv: Optional[list[str]] = None, *, open_browser: bool = False) -> int
             dense_store_override = str(Path(explicit).expanduser())
             overrides[DENSE_PROFILE_NAME] = dense_store_override
     elif initial_base is not None and not a.dry_run:
-        if initial_backend == "qwen4_fast":
+        if initial_backend in ("qwen4_fast", "moe_turbo"):
             if a.src is not None:
                 p0 = resolve(initial_base, context=a.context)
                 ensured = nvspool_storage.ensure(p0, a.storage, a.src, a.store_dir, a.side)
@@ -1197,6 +1211,27 @@ def main(argv: Optional[list[str]] = None, *, open_browser: bool = False) -> int
                 lazy_load=False,
             )
             return eng, "qwen4_fast"
+
+        if kind == "moe_turbo":
+            from nvspool.turbo import MoETurboEngine
+
+            store_path = Path(entry["store"])
+            prefix_dir = (
+                None
+                if a.no_prefix_cache
+                else (Path(a.prefix_cache_dir).expanduser() if a.prefix_cache_dir else (store_path / "prefix_cache_web"))
+            )
+            eng = MoETurboEngine(
+                name,
+                store_path,
+                context=int(use_ctx) if use_ctx is not None else None,
+                cache_limit_mb=a.cache_limit_mb,
+                threads=a.threads,
+                prefix_cache_dir=prefix_dir,
+                prefix_max_cache_gb=a.prefix_max_cache_gb,
+                enable_prefix_cache=not a.no_prefix_cache,
+            )
+            return eng, "moe_turbo"
 
         from nvspool.chat import open_engine
 

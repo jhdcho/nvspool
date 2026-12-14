@@ -8,6 +8,7 @@ repo = "mlx-community/Qwen3.6-35B-A3B-4bit"
 size_gb = 20.4
 model_types = ["qwen3_5_moe"]
 packed = "models/qwen36-35b"
+accelerated_strategies = ["turbo"]
 strategy = "top4"        # exact | top6 | top4 | fill71
 ram_gb = 10              # 10 -> cap 71, 15 -> cap 136; or set cap directly
 prefix_cache_gb = 1.0
@@ -57,6 +58,7 @@ size_gb = 15.3
 model_types = ["gemma4", "gemma4_text"]
 packed = "models/gemma4-26b"
 strategies = ["exact", "top4"]                           # 8 picks; top4 = the top 4
+accelerated_strategies = ["turbo"]
 strategy = "top4"
 ram_gb = 10
 tiers = { "10" = 50, "8" = 35, "6" = 20 }
@@ -78,6 +80,7 @@ size_gb = 16.9
 model_types = ["glm4_moe_lite"]
 packed = "models/glm47-flash"
 strategies = ["exact", "top2"]                           # 4 picks; top2 = the top 2 (top4 would be exact)
+accelerated_strategies = ["turbo"]
 strategy = "top2"
 ram_gb = 10
 tiers = { "10" = 20 }
